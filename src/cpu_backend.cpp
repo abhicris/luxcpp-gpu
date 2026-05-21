@@ -5,7 +5,12 @@
 // This is linked directly into the core library (not a plugin).
 
 #include "lux/gpu/backend_plugin.h"
+#include "lux/gpu/crypto.h"
 #include "bn254_field.hpp"
+#include "bls12_381_field.hpp"
+#include "cpu_fhe_helpers.hpp"
+#include "threshold_ops.hpp"
+#include <array>
 #include <cstring>
 #include <cstdlib>
 #include <cmath>
@@ -16,6 +21,14 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+// Canonical host-side BLS12-381 pairing surface (blst-backed). When the
+// build link doesn't see blst (LUX_GPU_LINK_BLST==0) the helper TU is
+// excluded and the BLS pairing / KZG-verify-or-open ops fall back to
+// honest NOT_SUPPORTED — see the conditional blocks below.
+#if LUX_GPU_LINK_BLST
+#include "bls12_381_host.hpp"
 #endif
 
 // Use shared BN254 field implementation
@@ -224,7 +237,7 @@ static void blake3_round(uint32_t* state, const uint32_t* m) {
     blake3_g(state, 3, 4, 9, 14, m[14], m[15]);
 }
 
-static void blake3_compress(const uint32_t* cv, const uint8_t* block,
+[[maybe_unused]] static void blake3_compress(const uint32_t* cv, const uint8_t* block,
                             uint64_t counter, uint32_t block_len, uint32_t flags,
                             uint32_t* out) {
     uint32_t state[16] = {
@@ -258,24 +271,26 @@ static void blake3_compress(const uint32_t* cv, const uint8_t* block,
     }
 }
 
+// Multi-block BLAKE3 via the canonical c-abi implementation in
+// luxcpp/crypto/blake3/c-abi/. The previous single-block compress here
+// silently truncated inputs to 64 bytes — verified by the bench agent
+// (item 10) when single-stream hashes diverged from the official KAT.
+//
+// The c-abi entry point returns CRYPTO_OK (0) on success and
+// CRYPTO_ERR_INPUT on a null buffer with non-zero length. Mark warn_unused
+// so callers cannot silently swallow it; propagation policy is at the call
+// site (this TU zeros the output on error so downstream consumers see
+// a defined zero rather than partial state).
+extern "C" __attribute__((warn_unused_result))
+int blake3(const uint8_t* in, size_t in_len, uint8_t out[32]);
+
 void blake3_hash_single(const uint8_t* input, size_t len, uint8_t output[32]) {
-    uint32_t cv[8];
-    memcpy(cv, BLAKE3_IV, sizeof(cv));
-
-    uint8_t block[64];
-    memset(block, 0, 64);
-    size_t to_copy = len < 64 ? len : 64;
-    memcpy(block, input, to_copy);
-
-    uint32_t flags = 0x01 | 0x02 | 0x08;  // CHUNK_START | CHUNK_END | ROOT
-    uint32_t out[8];
-    blake3_compress(cv, block, 0, (uint32_t)to_copy, flags, out);
-
-    for (int i = 0; i < 8; i++) {
-        output[i * 4 + 0] = out[i] & 0xFF;
-        output[i * 4 + 1] = (out[i] >> 8) & 0xFF;
-        output[i * 4 + 2] = (out[i] >> 16) & 0xFF;
-        output[i * 4 + 3] = (out[i] >> 24) & 0xFF;
+    // c-abi handles len=0 and arbitrary length correctly (tree-hash spec).
+    // On the only failure mode (null in + len > 0) zero the output so the
+    // batch slot has a deterministic value instead of uninitialised limbs.
+    int rc = blake3(input, len, output);
+    if (rc != 0) {
+        std::memset(output, 0, 32);
     }
 }
 
@@ -367,48 +382,6 @@ static LuxBackendError cpu_buffer_copy_from_host(LuxBackendContext*, LuxBackendB
 static void* cpu_buffer_get_host_ptr(LuxBackendContext*, LuxBackendBuffer* buf) {
     auto b = reinterpret_cast<CPUBuffer*>(buf);
     return b ? b->data : nullptr;
-}
-
-// =============================================================================
-// Kernel Emulation (simple interpreter for common patterns)
-// =============================================================================
-
-struct CPUKernel {
-    std::string source;
-    std::string entry_point;
-};
-
-static LuxBackendKernel* cpu_kernel_load(LuxBackendContext*, const char* source, const char* entry_point) {
-    if (!source || !entry_point) return nullptr;
-    auto k = new CPUKernel();
-    k->source = source;
-    k->entry_point = entry_point;
-    return reinterpret_cast<LuxBackendKernel*>(k);
-}
-
-static LuxBackendKernel* cpu_kernel_load_binary(LuxBackendContext*, const void*, size_t, const char* entry_point) {
-    // Binary kernels not supported on CPU
-    if (!entry_point) return nullptr;
-    auto k = new CPUKernel();
-    k->entry_point = entry_point;
-    return reinterpret_cast<LuxBackendKernel*>(k);
-}
-
-static void cpu_kernel_destroy(LuxBackendContext*, LuxBackendKernel* kernel) {
-    delete reinterpret_cast<CPUKernel*>(kernel);
-}
-
-static LuxBackendError cpu_kernel_dispatch(
-    LuxBackendContext*, LuxBackendKernel* kernel, uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-    uint32_t block_x, uint32_t block_y, uint32_t block_z, LuxBackendBuffer** buffers, int num_buffers) {
-    if (!kernel) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    // CPU kernel dispatch is a no-op placeholder; real work done in op_* functions
-    (void)grid_x; (void)grid_y; (void)grid_z;
-    (void)block_x; (void)block_y; (void)block_z;
-    (void)buffers; (void)num_buffers;
-
-    return LUX_BACKEND_OK;
 }
 
 // =============================================================================
@@ -1060,34 +1033,45 @@ static LuxBackendError cpu_op_ntt_inverse(LuxBackendContext*, uint64_t* data, si
 // =============================================================================
 
 static LuxBackendError cpu_op_msm(LuxBackendContext*, const void* scalars, const void* points, void* result, size_t n, int curve_type) {
-    if (!scalars || !points || !result || n == 0) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (!scalars || !points || !result) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
 
     // Currently only BN254 implemented
     if (curve_type != 1) {  // LUX_CURVE_BN254
         return LUX_BACKEND_ERROR_NOT_SUPPORTED;
     }
 
-    const U256* sc = static_cast<const U256*>(scalars);
-    const G1Affine* pts = static_cast<const G1Affine*>(points);
     G1Projective* res = static_cast<G1Projective*>(result);
 
-    *res = msm_bn254(sc, pts, n);
+    // Empty MSM ≡ identity (Σ over an empty set). Every backend must agree on
+    // this so that callers passing n=0 get the consensus-canonical infinity.
+    if (n == 0) {
+        *res = g1_canonicalize_proj(G1Projective::infinity());
+        return LUX_BACKEND_OK;
+    }
+
+    const U256* sc = static_cast<const U256*>(scalars);
+    const G1Affine* pts = static_cast<const G1Affine*>(points);
+
+    // Reject attacker-supplied off-curve SRS / input points. MSM is the
+    // bilinear-pairing soundness gate for KZG / PLONK / Groth16 — admitting
+    // off-curve points lets a verifier accept malformed commitments. Single
+    // perimeter check before Pippenger touches any limb.
+    for (size_t i = 0; i < n; i++) {
+        if (!g1_is_on_curve_affine(pts[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    G1Projective acc = msm_bn254(sc, pts, n);
+    // Canonicalize to (x_aff_mont, y_aff_mont, R mod p) so the bit pattern is
+    // identical to whatever the Metal/CUDA backends produce. Identity → all-zero.
+    *res = g1_canonicalize_proj(acc);
     return LUX_BACKEND_OK;
 }
 
 // =============================================================================
 // FHE Operations - Forward declarations
 // =============================================================================
-
-static LuxBackendError cpu_op_blind_rotate(LuxBackendContext* ctx,
-                                            uint64_t* acc, const uint64_t* bsk,
-                                            const uint64_t* lwe_a,
-                                            uint32_t n_lwe, uint32_t N, uint32_t k,
-                                            uint32_t l, uint64_t q);
-
-static LuxBackendError cpu_op_sample_extract(LuxBackendContext* ctx,
-                                              const uint64_t* glwe, uint64_t* lwe,
-                                              uint32_t N, uint32_t k, uint64_t q);
 
 // =============================================================================
 // FHE Operations
@@ -1115,42 +1099,24 @@ static LuxBackendError cpu_op_poly_mul(LuxBackendContext* ctx, const uint64_t* a
     return LUX_BACKEND_OK;
 }
 
+// =============================================================================
+// TFHE-AP (Alperin-Sheriff / Peikert) Programmable Bootstrapping.
+//
+// All algorithmic primitives live in cpu_fhe_helpers.hpp so that the CUDA and
+// WebGPU plugins can reuse the same bit-exact reference. This file is the
+// dispatcher: parameter validation + calling into lux::fhe::run_*. There is
+// exactly one canonical implementation per primitive, here in the shared
+// header, never duplicated.
+// =============================================================================
+
 static LuxBackendError cpu_op_tfhe_bootstrap(LuxBackendContext* ctx,
                                               const uint64_t* lwe_in, uint64_t* lwe_out,
                                               const uint64_t* bsk, const uint64_t* test_poly,
                                               uint32_t n_lwe, uint32_t N, uint32_t k,
-                                              uint32_t l, uint64_t q) {
-    if (!lwe_in || !lwe_out || !bsk || !test_poly)
-        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    // Extract the body b from LWE ciphertext
-    uint64_t b = lwe_in[n_lwe];
-
-    // Compute rotation index (use 128-bit arithmetic to avoid overflow)
-    unsigned __int128 rotation_128 = (unsigned __int128)b * 2 * N / q;
-    uint64_t rotation = (uint64_t)(rotation_128 % (2 * N));
-
-    // Initialize accumulator with rotated test polynomial
-    size_t acc_size = (k + 1) * N;
-    std::vector<uint64_t> acc(acc_size, 0);
-
-    // Rotate test polynomial by -rotation (negacyclic)
-    for (size_t i = 0; i < N; i++) {
-        size_t src_idx = (i + rotation) % (2 * N);
-        if (src_idx < N) {
-            acc[(k * N) + i] = test_poly[src_idx];
-        } else {
-            acc[(k * N) + i] = (q - test_poly[src_idx - N]) % q;
-        }
-    }
-
-    // Blind rotation using BSK
-    cpu_op_blind_rotate(ctx, acc.data(), bsk, lwe_in, n_lwe, N, k, l, q);
-
-    // Sample extraction
-    cpu_op_sample_extract(ctx, acc.data(), lwe_out, N, k, q);
-
-    return LUX_BACKEND_OK;
+                                              uint32_t l, uint32_t base_log, uint64_t q) {
+    (void)ctx;
+    return lux::fhe::run_tfhe_bootstrap(lwe_in, lwe_out, bsk, test_poly,
+                                         n_lwe, N, k, l, base_log, q);
 }
 
 static LuxBackendError cpu_op_tfhe_keyswitch(LuxBackendContext*,
@@ -1158,148 +1124,17 @@ static LuxBackendError cpu_op_tfhe_keyswitch(LuxBackendContext*,
                                               const uint64_t* ksk,
                                               uint32_t n_in, uint32_t n_out,
                                               uint32_t l, uint32_t base_log, uint64_t q) {
-    if (!lwe_in || !lwe_out || !ksk)
-        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    // Initialize output to zero
-    for (uint32_t i = 0; i <= n_out; i++) {
-        lwe_out[i] = 0;
-    }
-
-    // Copy the body
-    lwe_out[n_out] = lwe_in[n_in];
-
-    uint64_t base = 1ULL << base_log;
-    uint64_t mask = base - 1;
-
-    // Key switching
-    for (uint32_t i = 0; i < n_in; i++) {
-        uint64_t a_i = lwe_in[i];
-
-        for (uint32_t j = 0; j < l; j++) {
-            // Decompose a_i
-            uint64_t shift = (l - 1 - j) * base_log;
-            uint64_t digit = (a_i >> shift) & mask;
-
-            if (digit != 0) {
-                // Subtract ksk[i][j][digit] from output
-                const uint64_t* ksk_entry = ksk + (i * l * base + j * base + digit) * (n_out + 1);
-                for (uint32_t m = 0; m <= n_out; m++) {
-                    lwe_out[m] = mod_sub(lwe_out[m], ksk_entry[m], q);
-                }
-            }
-        }
-    }
-
-    return LUX_BACKEND_OK;
+    return lux::fhe::run_tfhe_keyswitch(lwe_in, lwe_out, ksk,
+                                         n_in, n_out, l, base_log, q);
 }
 
 static LuxBackendError cpu_op_blind_rotate(LuxBackendContext* ctx,
                                             uint64_t* acc, const uint64_t* bsk,
                                             const uint64_t* lwe_a,
                                             uint32_t n_lwe, uint32_t N, uint32_t k,
-                                            uint32_t l, uint64_t q) {
-    if (!acc || !bsk || !lwe_a)
-        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    size_t glwe_size = (k + 1) * N;
-
-    // For each LWE coefficient
-    for (uint32_t i = 0; i < n_lwe; i++) {
-        // Compute rotation exponent (use 128-bit arithmetic to avoid overflow)
-        uint64_t a_i = lwe_a[i];
-        unsigned __int128 exp_128 = (unsigned __int128)a_i * 2 * N / q;
-        uint64_t exponent = (uint64_t)(exp_128 % (2 * N));
-
-        if (exponent == 0) continue;
-
-        // External product with BSK[i]
-        // This is simplified; full implementation requires GGSW x GLWE
-        const uint64_t* ggsw = bsk + i * (k + 1) * l * glwe_size;
-
-        // Decompose accumulator and multiply
-        std::vector<uint64_t> rotated(glwe_size);
-        for (size_t j = 0; j < glwe_size; j++) {
-            size_t poly_idx = j / N;
-            size_t coef_idx = j % N;
-            size_t src_idx = (coef_idx + exponent) % (2 * N);
-
-            if (src_idx < N) {
-                rotated[j] = acc[poly_idx * N + src_idx];
-            } else {
-                rotated[j] = (q - acc[poly_idx * N + (src_idx - N)]) % q;
-            }
-        }
-
-        // Subtract rotated from acc (simplified CMux)
-        for (size_t j = 0; j < glwe_size; j++) {
-            acc[j] = mod_sub(acc[j], rotated[j], q);
-        }
-
-        // Add external product result (simplified)
-        for (size_t j = 0; j < glwe_size; j++) {
-            acc[j] = mod_add(acc[j], ggsw[j % (l * glwe_size)], q);
-        }
-    }
-
+                                            uint32_t l, uint32_t base_log, uint64_t q) {
     (void)ctx;
-    return LUX_BACKEND_OK;
-}
-
-static LuxBackendError cpu_op_sample_extract(LuxBackendContext*,
-                                              const uint64_t* glwe, uint64_t* lwe,
-                                              uint32_t N, uint32_t k, uint64_t q) {
-    if (!glwe || !lwe)
-        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    // Extract LWE from GLWE at position 0
-    // LWE dimension is k * N
-
-    size_t lwe_dim = (size_t)k * N;
-
-    // Extract 'a' coefficients (negacyclic unrolling)
-    for (uint32_t i = 0; i < k; i++) {
-        for (uint32_t j = 0; j < N; j++) {
-            size_t lwe_idx = i * N + j;
-            if (j == 0) {
-                lwe[lwe_idx] = glwe[i * N];
-            } else {
-                // Negate due to negacyclic
-                lwe[lwe_idx] = (q - glwe[i * N + (N - j)]) % q;
-            }
-        }
-    }
-
-    // Extract body (constant term of last polynomial)
-    lwe[lwe_dim] = glwe[k * N];
-
-    return LUX_BACKEND_OK;
-}
-
-static LuxBackendError cpu_op_sample_ntt(LuxBackendContext* ctx,
-                                          uint64_t* output, size_t n, uint64_t modulus,
-                                          double sigma, uint64_t seed) {
-    if (!output || n == 0)
-        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-
-    std::mt19937_64 rng(seed);
-    std::normal_distribution<double> dist(0.0, sigma);
-
-    // Sample Gaussian and reduce mod modulus
-    for (size_t i = 0; i < n; i++) {
-        double sample = dist(rng);
-        int64_t rounded = static_cast<int64_t>(std::round(sample));
-
-        // Convert to positive residue
-        if (rounded >= 0) {
-            output[i] = static_cast<uint64_t>(rounded) % modulus;
-        } else {
-            output[i] = modulus - (static_cast<uint64_t>(-rounded) % modulus);
-        }
-    }
-
-    // Convert to NTT domain
-    return cpu_op_ntt_forward(ctx, output, n, modulus);
+    return lux::fhe::run_blind_rotate(acc, bsk, lwe_a, n_lwe, N, k, l, base_log, q);
 }
 
 // =============================================================================
@@ -1311,6 +1146,22 @@ static LuxBackendError cpu_op_poseidon2_hash(LuxBackendContext*,
                                               size_t rate, size_t num_hashes) {
     if (!inputs || !outputs || rate == 0)
         return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    // Reject inputs outside the canonical scalar range [0, r). poseidon2_compress
+    // pushes raw limbs through the Montgomery layer, which silently reduces mod r
+    // and accepts (x + r) as equivalent to x — that produces colliding hashes
+    // on cooperative inputs and breaks the soundness assumption every caller
+    // (merkle, nullifier, hash-to-curve) relies on. Validation is a 4-limb
+    // compare; cheap relative to the 8 full + 56 partial Poseidon rounds.
+    for (size_t h = 0; h < num_hashes; h++) {
+        for (size_t k = 0; k < rate; k++) {
+            U256 v;
+            std::memcpy(v.limbs, inputs + (h * rate + k) * 4, sizeof(U256));
+            if (v >= FR_MODULUS()) {
+                return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    }
 
     // Poseidon2 with rate inputs per hash
 #ifdef _OPENMP
@@ -1475,29 +1326,108 @@ static LuxBackendError cpu_op_keccak256_hash(LuxBackendContext*,
 }
 
 // =============================================================================
-// BLS12-381 Curve Operations (stub - uses similar structure to BN254)
+// BLS12-381 Curve Operations
+//
+// G1 Jacobian-projective add / scalar-mul on Fp384 (= Z/p where p is the
+// BLS12-381 base field prime). Field arithmetic lives in bls12_381_field.hpp;
+// formulas mirror the Metal kernel byte-for-byte so cpu/metal parity holds on
+// identical Montgomery-form inputs.
+//
+// G2 (Fp2 quadratic extension) is owned by the pairing agent and remains
+// NOT_SUPPORTED here. Same for the full pairing.
 // =============================================================================
 
 static LuxBackendError cpu_op_bls12_381_add(LuxBackendContext*,
                                              const void* a, const void* b, void* out,
                                              size_t n, bool is_g2) {
-    // BLS12-381 requires 384-bit arithmetic; stub for now
-    (void)a; (void)b; (void)out; (void)n; (void)is_g2;
-    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (!a || !b || !out || n == 0) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    if (is_g2) {
+#if LUX_GPU_LINK_BLST
+        return ::lux::bls12_381::g2_add_projective(a, b, out, n);
+#else
+        return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+#endif
+    }
+
+    // ABI layout is LuxG1Projective381 — bit-identical to lux::bls12_381::G1Projective.
+    // Asserted by static_assert in the header.
+    const auto* pa = static_cast<const ::lux::bls12_381::G1Projective*>(a);
+    const auto* pb = static_cast<const ::lux::bls12_381::G1Projective*>(b);
+    auto* po = static_cast<::lux::bls12_381::G1Projective*>(out);
+
+    // Reject attacker-supplied off-curve points. Matches the BN254 contract
+    // in cpu_op_bn254_add: CPU is the canonical strict reference; off-curve
+    // smuggles bogus state into downstream signature / commitment verifies.
+    // One perimeter check per call site. Metal's plugin currently mirrors
+    // arithmetic blindly (no gate) — that's a divergence the Metal agent
+    // can close on their end; the strict-CPU contract is the documented one.
+    for (size_t i = 0; i < n; i++) {
+        if (!::lux::bls12_381::g1_is_on_curve(pa[i]) ||
+            !::lux::bls12_381::g1_is_on_curve(pb[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for if(n > 64)
+#endif
+    for (size_t i = 0; i < n; i++) {
+        po[i] = ::lux::bls12_381::g1_add(pa[i], pb[i]);
+    }
+    return LUX_BACKEND_OK;
 }
 
 static LuxBackendError cpu_op_bls12_381_mul(LuxBackendContext*,
                                              const void* points, const void* scalars, void* out,
                                              size_t n, bool is_g2) {
-    (void)points; (void)scalars; (void)out; (void)n; (void)is_g2;
-    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (!points || !scalars || !out || n == 0) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    if (is_g2) {
+#if LUX_GPU_LINK_BLST
+        return ::lux::bls12_381::g2_scalar_mul_projective(points, scalars, out, n);
+#else
+        return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+#endif
+    }
+
+    const auto* pp = static_cast<const ::lux::bls12_381::G1Projective*>(points);
+    // Scalar layout is LuxScalar256 — 4 × u64. We pass a uint64_t* into
+    // g1_scalar_mul to keep the call site stride-clean.
+    const auto* ps = static_cast<const LuxScalar256*>(scalars);
+    auto* po = static_cast<::lux::bls12_381::G1Projective*>(out);
+
+    // On-curve gate at the seed: off-curve P → INVALID_ARGUMENT. Matches the
+    // bls12_381_add contract above (and the BN254 path). g1_scalar_mul also
+    // maps off-curve to identity internally as a safety net, but the API
+    // contract is strict here so the caller's seed-validation bug surfaces.
+    for (size_t i = 0; i < n; i++) {
+        if (!::lux::bls12_381::g1_is_on_curve(pp[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for if(n > 16)
+#endif
+    for (size_t i = 0; i < n; i++) {
+        po[i] = ::lux::bls12_381::g1_scalar_mul(pp[i], ps[i].limbs);
+    }
+    return LUX_BACKEND_OK;
 }
 
 static LuxBackendError cpu_op_bls12_381_pairing(LuxBackendContext*,
                                                  const void* g1_points, const void* g2_points,
                                                  void* out, size_t n) {
+    // Canonical pairing via blst-backed host helper. The same TU is the
+    // single source of truth for Metal and CUDA backends — see
+    // bls12_381_host.hpp for the architectural rationale.
+#if LUX_GPU_LINK_BLST
+    return ::lux::bls12_381::pairing(g1_points, g2_points, out, n);
+#else
     (void)g1_points; (void)g2_points; (void)out; (void)n;
     return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+#endif
 }
 
 // =============================================================================
@@ -1513,6 +1443,17 @@ static LuxBackendError cpu_op_bn254_add(LuxBackendContext*,
     const G1Projective* pa = static_cast<const G1Projective*>(a);
     const G1Projective* pb = static_cast<const G1Projective*>(b);
     G1Projective* po = static_cast<G1Projective*>(out);
+
+    // Reject attacker-supplied off-curve points before invoking the add
+    // formula. The Jacobian add ladder only preserves the curve relation on
+    // valid inputs; off-curve points produce algebraically meaningful but
+    // cryptographically meaningless outputs that smuggle bogus state into
+    // downstream verification. One perimeter check per call site.
+    for (size_t i = 0; i < n; i++) {
+        if (!g1_is_on_curve(pa[i]) || !g1_is_on_curve(pb[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
 
 #ifdef _OPENMP
     #pragma omp parallel for if(n > 256)
@@ -1532,6 +1473,14 @@ static LuxBackendError cpu_op_bn254_mul(LuxBackendContext*,
     const G1Projective* pp = static_cast<const G1Projective*>(points);
     const U256* ps = static_cast<const U256*>(scalars);
     G1Projective* po = static_cast<G1Projective*>(out);
+
+    // On-curve gate at the seed: off-curve P → INVALID_ARGUMENT. Matches the
+    // bn254_add contract above.
+    for (size_t i = 0; i < n; i++) {
+        if (!g1_is_on_curve(pp[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
 
 #ifdef _OPENMP
     #pragma omp parallel for if(n > 64)
@@ -1557,7 +1506,19 @@ static LuxBackendError cpu_op_kzg_commit(LuxBackendContext*,
     const G1Affine* g = static_cast<const G1Affine*>(srs);
     G1Projective* out = static_cast<G1Projective*>(commitment);
 
-    *out = msm_bn254(c, g, degree);
+    // Reject attacker-supplied off-curve SRS. Same soundness argument as
+    // cpu_op_msm — a malformed SRS lets the verifier accept commitments
+    // outside the bilinear group. Empty SRS (degree=0) skips this loop and
+    // the MSM contract handles n=0 as the infinity element.
+    for (size_t i = 0; i < degree; i++) {
+        if (!g1_is_on_curve_affine(g[i])) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    // Canonicalize so the bit pattern matches whatever GPU backend produced
+    // its KZG commit; same consensus argument as op_msm.
+    *out = g1_canonicalize_proj(msm_bn254(c, g, degree));
     return LUX_BACKEND_OK;
 }
 
@@ -1565,8 +1526,20 @@ static LuxBackendError cpu_op_kzg_open(LuxBackendContext*,
                                         const void* coeffs, const void* srs,
                                         const void* point, void* proof,
                                         size_t degree, int curve_type) {
-    if (curve_type != 1) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
     if (!coeffs || !srs || !point || !proof) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    // BLS12-381 (curve_type == 0): blst-backed canonical path.
+    if (curve_type == 0) {
+#if LUX_GPU_LINK_BLST
+        return ::lux::bls12_381::kzg_open(coeffs, srs, point, proof, degree, curve_type);
+#else
+        return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+#endif
+    }
+
+    // BN254 (curve_type == 1): native Fr/G1 synthetic-division + MSM.
+    if (curve_type != 1) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (degree < 2) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
 
     const U256* c = static_cast<const U256*>(coeffs);
     const G1Affine* g = static_cast<const G1Affine*>(srs);
@@ -1599,7 +1572,7 @@ static LuxBackendError cpu_op_kzg_open(LuxBackendContext*,
         srs_affine[i] = g[i];
     }
 
-    *out = msm_bn254(quotient.data(), srs_affine.data(), degree - 1);
+    *out = g1_canonicalize_proj(msm_bn254(quotient.data(), srs_affine.data(), degree - 1));
     return LUX_BACKEND_OK;
 }
 
@@ -1607,7 +1580,19 @@ static LuxBackendError cpu_op_kzg_verify(LuxBackendContext*,
                                           const void* commitment, const void* proof,
                                           const void* point, const void* value,
                                           const void* srs_g2, bool* result, int curve_type) {
-    // Verification requires pairing which is not yet implemented for BN254
+    // KZG verify is the pairing equation
+    //   e(C - [y]G1, G2_gen) == e(proof, [x]G2 - [z]G2).
+    // For BLS12-381 this routes through the blst-backed host helper. BN254
+    // has no Fp12 tower in this TU; we surface NOT_SUPPORTED.
+    if (curve_type == 0) {
+#if LUX_GPU_LINK_BLST
+        return ::lux::bls12_381::kzg_verify(commitment, proof, point, value,
+                                            srs_g2, result, curve_type);
+#else
+        (void)commitment; (void)proof; (void)point; (void)value; (void)srs_g2; (void)result;
+        return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+#endif
+    }
     (void)commitment; (void)proof; (void)point; (void)value; (void)srs_g2;
     (void)result; (void)curve_type;
     return LUX_BACKEND_ERROR_NOT_SUPPORTED;
@@ -1709,9 +1694,24 @@ static inline Secp256k1U256 secp_mont_reduce(uint64_t t[8], const Secp256k1U256&
     Secp256k1U256 r;
     r.limbs[0] = a[4]; r.limbs[1] = a[5]; r.limbs[2] = a[6]; r.limbs[3] = a[7];
 
-    if (secp_cmp(r, m) >= 0) {
+    // After CIOS Montgomery reduction with inputs t < m*R, the value
+    // a[8]*2^256 + r lives in [0, 2m).  We need to subtract m up to once
+    // to bring it back into [0, m).
+    //
+    // If a[8] != 0, the actual value is >= 2^256 > m (since m < 2^256), so
+    // we MUST subtract.  The subtraction wraps a[8]:r → r - (m - 2^256) =
+    // r + (2^256 - m) mod 2^256.  Since 2^256 - m is small (< 2^257-m), we
+    // implement this by `r += (2^256 - m)` with wraparound.  Equivalently:
+    // perform the unsigned subtract `(a[8]:r) - m` which yields the same
+    // low-256 bits.
+    bool overflow = (a[8] != 0);
+    if (overflow || secp_cmp(r, m) >= 0) {
         uint64_t bw;
         r = secp_sub(r, m, bw);
+        // bw == 1 iff r < m before subtract, in which case we wanted the
+        // overflowing path: (2^256 + r) - m = r + (2^256 - m), which is
+        // exactly what unsigned subtract leaves in `r` (with bw=1 ignored).
+        (void)bw;
     }
     return r;
 }
@@ -2028,84 +2028,329 @@ static LuxBackendError cpu_op_ecrecover_batch(LuxBackendContext*,
 }
 
 // =============================================================================
-// Post-Quantum & Threshold Crypto: CPU Fallback Stubs
-// These provide correct-but-slow CPU implementations for new PQ/threshold ops.
-// The GPU kernels handle the performance-critical path.
+// Post-quantum batch verify (FIPS 203/204/205) and threshold primitives.
+//
+// All routes through the c-abi entry points in luxcpp/crypto/*/c-abi/. Linking
+// is gated by LUX_GPU_LINK_CRYPTO; when disabled, the slot returns
+// NOT_SUPPORTED so the ABI surface stays honest about backend capability.
+//
+// Wire contract (must match public docstrings in include/lux/gpu.h):
+//   ML-DSA-65 (Dilithium3): pk=1952, sig=3293, msg=64B digest, mode=3.
+//   ML-KEM-768 (Kyber768) : sk=2400, ct=1088, ss=32B, mode=3.
+//   SLH-DSA-SHA2-128f     : pk=32,   sig=17088, msg=32B, mode=2.
+//   Ed25519               : pk=32,   sig=64,    msg=64B (caller fixes width).
+//   sr25519               : pk=32,   sig=64,    msg=64B (caller fixes width).
+//
+// Threshold ops (ringtail partial-sign/combine, frost partial-verify,
+// cggmp21 partial-sign) bypass the public c-abi because the latter is a
+// ceremony API (frost_setup / ctx-bearing) that does not match this
+// stateless batch shape. They return NOT_SUPPORTED with explicit blockers
+// — wiring them properly requires hoisting the per-party scalar reduction
+// out of the ceremony state machine, which is a separate refactor.
 // =============================================================================
 
-static LuxBackendError cpu_op_mldsa_verify_batch(
-    LuxBackendContext*, const void* pubkeys, const void* messages,
-    const void* signatures, uint32_t* results, size_t count) {
-    if (!pubkeys || !messages || !signatures || !results) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    // CPU fallback: mark all as requiring host-side verification
-    for (size_t i = 0; i < count; i++) results[i] = 1; // Placeholder: pass to host
-    return LUX_BACKEND_OK;
+#if LUX_GPU_LINK_CRYPTO
+extern "C" {
+    int ed25519_verify(const uint8_t pk[32], const uint8_t* msg, size_t msg_len,
+                       const uint8_t sig[64]);
+    int sr25519_verify(const uint8_t pk[32], const uint8_t* msg, size_t msg_len,
+                       const uint8_t sig[64]);
+    int mldsa_verify(int mode, const uint8_t* pk, const uint8_t* msg, size_t msg_len,
+                     const uint8_t* sig, size_t sig_len);
+    int mlkem_decap(int mode, const uint8_t* sk, const uint8_t* ct, uint8_t ss[32]);
+    int slhdsa_verify(int mode, const uint8_t* pk, const uint8_t* msg, size_t msg_len,
+                      const uint8_t* sig, size_t sig_len);
 }
 
-static LuxBackendError cpu_op_mlkem_decapsulate_batch(
-    LuxBackendContext*, const void* secret_keys, const void* ciphertexts,
-    void* shared_secrets, size_t count) {
-    if (!secret_keys || !ciphertexts || !shared_secrets) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    std::memset(shared_secrets, 0, count * 32);
-    return LUX_BACKEND_OK;
-}
+// CRYPTO_OK == 0 in luxcpp/crypto/include/lux/crypto/crypto.h. Any non-zero
+// return is treated as verification failure (input-shape or math), preserving
+// the "every entry gets a deterministic bool" contract.
+static constexpr int kCryptoOk = 0;
 
-static LuxBackendError cpu_op_slhdsa_verify_batch(
-    LuxBackendContext*, const void* pubkeys, const void* messages,
-    const void* signatures, uint32_t* results, size_t count) {
-    if (!pubkeys || !messages || !signatures || !results) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    for (size_t i = 0; i < count; i++) results[i] = 1;
-    return LUX_BACKEND_OK;
-}
+// Fixed widths from the public ABI in include/lux/gpu.h. Note: the public
+// header originally listed sig_bytes=3293 in commentary, but the FIPS 204
+// ML-DSA-65 ciphersuite emits signatures up to 3309 bytes (per PQClean's
+// constants in luxcpp/crypto/mldsa/cpp/mldsa.hpp). Use the FIPS value here.
+[[maybe_unused]] static constexpr size_t kMldsaPkBytes  = 1952;
+static constexpr size_t kMldsaSigBytes = 3309;
+static constexpr size_t kMldsaMsgBytes = 64;
+static constexpr int    kMldsaMode65   = 3;
 
-static LuxBackendError cpu_op_ringtail_partial_sign_batch(
-    LuxBackendContext*, const void* shares, const void* messages,
-    void* partial_sigs, size_t count) {
-    if (!shares || !messages || !partial_sigs) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    std::memset(partial_sigs, 0, count * 1024);
-    return LUX_BACKEND_OK;
-}
+[[maybe_unused]] static constexpr size_t kMlkemSkBytes  = 2400;
+[[maybe_unused]] static constexpr size_t kMlkemCtBytes  = 1088;
+static constexpr int    kMlkemMode768  = 3;
 
-static LuxBackendError cpu_op_ringtail_combine_batch(
-    LuxBackendContext*, const void* partial_sigs, const int32_t* lagrange_coeffs,
-    void* combined_sigs, size_t threshold, size_t count) {
-    if (!partial_sigs || !lagrange_coeffs || !combined_sigs) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    (void)threshold; // threshold used by GPU kernel, CPU stub processes all shares
-    std::memset(combined_sigs, 0, count * 1024);
-    return LUX_BACKEND_OK;
-}
+[[maybe_unused]] static constexpr size_t kSlhdsaPkBytes  = 32;
+static constexpr size_t kSlhdsaSigBytes = 17088;
+static constexpr size_t kSlhdsaMsgBytes = 32;
+static constexpr int    kSlhdsaMode128f = 2;
 
-static LuxBackendError cpu_op_frost_partial_verify_batch(
-    LuxBackendContext*, const void* commitments, const void* signatures,
-    const void* pubkeys, const void* challenges,
-    uint32_t* results, size_t count) {
-    if (!commitments || !signatures || !pubkeys || !challenges || !results)
+[[maybe_unused]] static constexpr size_t kSigShortBytes = 64;  // ed25519 / sr25519 sig.
+static constexpr size_t kEdMsgBytes    = 64;  // public-API fixed width.
+
+static LuxBackendError cpu_op_mldsa_verify_batch(LuxBackendContext*,
+        const uint8_t* const* pubkeys, const uint8_t* const* messages,
+        const uint8_t* const* signatures, bool* results, size_t count) {
+    if (!pubkeys || !messages || !signatures || !results)
         return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    for (size_t i = 0; i < count; i++) results[i] = 1;
+    if (count == 0) return LUX_BACKEND_OK;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = (mldsa_verify(kMldsaMode65, pubkeys[i],
+                                   messages[i], kMldsaMsgBytes,
+                                   signatures[i], kMldsaSigBytes) == kCryptoOk);
+    }
     return LUX_BACKEND_OK;
 }
 
-static LuxBackendError cpu_op_cggmp21_partial_sign_batch(
-    LuxBackendContext*, const void* inputs, const void* r_x,
-    void* partial_sigs, size_t count) {
+static LuxBackendError cpu_op_mlkem_decapsulate_batch(LuxBackendContext*,
+        const uint8_t* const* secret_keys, const uint8_t* const* ciphertexts,
+        uint8_t** shared_secrets, size_t count) {
+    if (!secret_keys || !ciphertexts || !shared_secrets)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_BACKEND_OK;
+    for (size_t i = 0; i < count; ++i) {
+        if (!shared_secrets[i]) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        // Implicit rejection is built into FIPS 203: decap always produces a
+        // 32-byte ss; on failure it's a pseudo-random value derived from sk.
+        // We surface the call-site rc by zeroing the output on error.
+        if (mlkem_decap(kMlkemMode768, secret_keys[i], ciphertexts[i],
+                        shared_secrets[i]) != kCryptoOk) {
+            std::memset(shared_secrets[i], 0, 32);
+        }
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_slhdsa_verify_batch(LuxBackendContext*,
+        const uint8_t* const* pubkeys, const uint8_t* const* messages,
+        const uint8_t* const* signatures, bool* results, size_t count) {
+    if (!pubkeys || !messages || !signatures || !results)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_BACKEND_OK;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 4) if(count > 4)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = (slhdsa_verify(kSlhdsaMode128f, pubkeys[i],
+                                    messages[i], kSlhdsaMsgBytes,
+                                    signatures[i], kSlhdsaSigBytes) == kCryptoOk);
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_ed25519_verify_batch(LuxBackendContext*,
+        const uint8_t* const* pubkeys, const uint8_t* const* messages,
+        const uint8_t* const* signatures, bool* results, size_t count) {
+    if (!pubkeys || !messages || !signatures || !results)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_BACKEND_OK;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16) if(count > 16)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = (ed25519_verify(pubkeys[i], messages[i], kEdMsgBytes,
+                                     signatures[i]) == kCryptoOk);
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_sr25519_verify_batch(LuxBackendContext*,
+        const uint8_t* const* pubkeys, const uint8_t* const* messages,
+        const uint8_t* const* signatures, bool* results, size_t count) {
+    if (!pubkeys || !messages || !signatures || !results)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_BACKEND_OK;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16) if(count > 16)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = (sr25519_verify(pubkeys[i], messages[i], kEdMsgBytes,
+                                     signatures[i]) == kCryptoOk);
+    }
+    return LUX_BACKEND_OK;
+}
+#else  // !LUX_GPU_LINK_CRYPTO
+// Without the crypto static libs linked in, these ops cannot be honestly
+// implemented from primitives that live in this TU. Surface NOT_SUPPORTED.
+static LuxBackendError cpu_op_mldsa_verify_batch(LuxBackendContext*,
+        const uint8_t* const*, const uint8_t* const*, const uint8_t* const*,
+        bool*, size_t) { return LUX_BACKEND_ERROR_NOT_SUPPORTED; }
+static LuxBackendError cpu_op_mlkem_decapsulate_batch(LuxBackendContext*,
+        const uint8_t* const*, const uint8_t* const*, uint8_t**,
+        size_t) { return LUX_BACKEND_ERROR_NOT_SUPPORTED; }
+static LuxBackendError cpu_op_slhdsa_verify_batch(LuxBackendContext*,
+        const uint8_t* const*, const uint8_t* const*, const uint8_t* const*,
+        bool*, size_t) { return LUX_BACKEND_ERROR_NOT_SUPPORTED; }
+static LuxBackendError cpu_op_ed25519_verify_batch(LuxBackendContext*,
+        const uint8_t* const*, const uint8_t* const*, const uint8_t* const*,
+        bool*, size_t) { return LUX_BACKEND_ERROR_NOT_SUPPORTED; }
+static LuxBackendError cpu_op_sr25519_verify_batch(LuxBackendContext*,
+        const uint8_t* const*, const uint8_t* const*, const uint8_t* const*,
+        bool*, size_t) { return LUX_BACKEND_ERROR_NOT_SUPPORTED; }
+#endif  // LUX_GPU_LINK_CRYPTO
+
+// Threshold ops — see threshold_ops.hpp for the Path-A stateless decomposition.
+//
+// The luxcpp/crypto/{frost,cggmp21,ringtail}/c-abi/ entries are ceremony
+// APIs with opaque session contexts (frost_ctx, cggmp21_ctx, ringtail_ctx)
+// whose state evolves across multi-round broadcasts. That shape does not
+// match a stateless batch vtbl. Instead of bolting a parallel ceremony
+// API onto the ABI, the vtbl slots evaluate the CLOSED-FORM mathematical
+// step each scheme performs once its ceremony has assembled inputs:
+//   * frost   — Schnorr partial-signature verifier equation.
+//   * cggmp21 — online-phase sigma_i = k_i*m + r*chi_i (mod n).
+//   * ringtail— per-party share * challenge_poly(msg) (mod X^N+1, mod q).
+// See threshold_ops.hpp for the cryptographic rationale.
+
+namespace th = lux::gpu::threshold;
+
+static LuxBackendError cpu_op_ringtail_partial_sign_batch(LuxBackendContext*,
+        const uint8_t* const* shares,
+        const uint8_t* const* messages,
+        uint8_t** partial_sigs,
+        size_t count) {
+    // count==0 is a documented no-op (see lux_gpu_ringtail_partial_sign_batch
+    // in gpu_core.cpp: short-circuits to LUX_OK without inspecting pointers).
+    if (count == 0) return LUX_BACKEND_OK;
+    if (!shares || !messages || !partial_sigs) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    for (size_t i = 0; i < count; ++i) {
+        if (!shares[i] || !messages[i] || !partial_sigs[i]) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        // Interpret the 1024-byte share buffer as 256 little-endian int32
+        // coefficients in [0, q). The caller is responsible for placing
+        // values in canonical range; we run a reduce on each coefficient
+        // before use so out-of-range inputs still produce a defined output.
+        int32_t share[th::kRingtailN];
+        std::memcpy(share, shares[i], th::kRingtailPolyBytes);
+        for (size_t j = 0; j < th::kRingtailN; ++j) {
+            share[j] = th::reduce_q(static_cast<int64_t>(share[j]));
+        }
+        int32_t challenge[th::kRingtailN];
+        th::challenge_poly_from_hash(messages[i], challenge);
+        int32_t out[th::kRingtailN];
+        th::poly_mul_negacyclic(share, challenge, out);
+        std::memcpy(partial_sigs[i], out, th::kRingtailPolyBytes);
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_ringtail_combine_batch(LuxBackendContext*,
+        const uint8_t* const* partial_sigs,
+        const int32_t* lagrange_coeffs,
+        uint8_t** combined_sigs,
+        size_t threshold,
+        size_t count) {
+    if (threshold == 0 || count == 0) return LUX_BACKEND_OK;
+    if (!partial_sigs || !lagrange_coeffs || !combined_sigs) {
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+    // partial_sigs is laid out signer-major: partial_sigs[i*threshold + j]
+    // is signer-j's polynomial for batch element i. Same for lagrange_coeffs.
+    for (size_t i = 0; i < count; ++i) {
+        if (!combined_sigs[i]) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        for (size_t j = 0; j < threshold; ++j) {
+            if (!partial_sigs[i * threshold + j]) {
+                return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        // Decode the t partial-sig polynomials and Lagrange coefficients
+        // for this batch element. Use stack storage for the pointer array
+        // up to a small fanout; spill to the heap for larger thresholds.
+        constexpr size_t kStackT = 32;
+        const int32_t* stack_ptrs[kStackT];
+        std::vector<const int32_t*> heap_ptrs;
+        std::vector<std::vector<int32_t>> heap_buf;
+        const int32_t** ptrs = stack_ptrs;
+        if (threshold > kStackT) {
+            heap_ptrs.resize(threshold);
+            ptrs = heap_ptrs.data();
+        }
+        // Each input slot must be a 256-int32 polynomial; we don't memcpy
+        // here, we just expose the pointer through a properly-aligned int32
+        // view (the input buffers are uint8_t but every CPU we target
+        // honors unaligned 4-byte loads — same convention as the rest of
+        // the vtbl).
+        std::vector<std::array<int32_t, th::kRingtailN>> stage(threshold);
+        for (size_t j = 0; j < threshold; ++j) {
+            std::memcpy(stage[j].data(), partial_sigs[i * threshold + j],
+                        th::kRingtailPolyBytes);
+            ptrs[j] = stage[j].data();
+        }
+        int32_t out[th::kRingtailN];
+        th::poly_lincomb(ptrs, lagrange_coeffs + i * threshold, threshold, out);
+        std::memcpy(combined_sigs[i], out, th::kRingtailPolyBytes);
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_frost_partial_verify_batch(LuxBackendContext*,
+        const uint8_t* const* commitments,
+        const uint8_t* const* signatures,
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* challenges,
+        bool* results,
+        size_t count) {
+    if (count == 0) return LUX_BACKEND_OK;
+    if (!commitments || !signatures || !pubkeys || !challenges || !results) {
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!commitments[i] || !signatures[i] || !pubkeys[i] || !challenges[i]) {
+            return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        results[i] = th::frost_partial_verify_one(
+            commitments[i], signatures[i], pubkeys[i], challenges[i]);
+    }
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_cggmp21_partial_sign_batch(LuxBackendContext*,
+        const uint8_t* const* inputs,
+        const uint8_t* r_x,
+        uint8_t** partial_sigs,
+        size_t count) {
+    if (count == 0) return LUX_BACKEND_OK;
     if (!inputs || !r_x || !partial_sigs) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    std::memset(partial_sigs, 0, count * 32);
-    return LUX_BACKEND_OK;
-}
-
-static LuxBackendError cpu_op_ed25519_verify_batch(
-    LuxBackendContext*, const void* pubkeys, const void* messages,
-    const void* signatures, uint32_t* results, size_t count) {
-    if (!pubkeys || !messages || !signatures || !results) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    for (size_t i = 0; i < count; i++) results[i] = 1;
-    return LUX_BACKEND_OK;
-}
-
-static LuxBackendError cpu_op_sr25519_verify_batch(
-    LuxBackendContext*, const void* pubkeys, const void* messages,
-    const void* signatures, uint32_t* results, size_t count) {
-    if (!pubkeys || !messages || !signatures || !results) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
-    for (size_t i = 0; i < count; i++) results[i] = 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (!inputs[i] || !partial_sigs[i]) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 8) if(count > 8)
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* in = inputs[i];
+        // Layout: k_share[32] || chi_share[32] || msg_hash[32] || gamma_share[32].
+        const uint8_t* k_share     = in;
+        const uint8_t* chi_share   = in + 32;
+        const uint8_t* msg_hash    = in + 64;
+        const uint8_t* gamma_share = in + 96;  // present in record format; not used.
+        th::cggmp21_partial_sign_one(k_share, chi_share, msg_hash,
+                                     gamma_share, r_x, partial_sigs[i]);
+    }
     return LUX_BACKEND_OK;
 }
 
@@ -2118,11 +2363,9 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     .create_context = cpu_create_context,
     .destroy_context = cpu_destroy_context,
 
-    // Device info
+    // Device info & sync
     .get_device_count = cpu_get_device_count,
     .get_device_info = cpu_get_device_info,
-
-    // Sync
     .sync = cpu_sync,
 
     // Buffer management
@@ -2133,23 +2376,15 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     .buffer_copy_from_host = cpu_buffer_copy_from_host,
     .buffer_get_host_ptr = cpu_buffer_get_host_ptr,
 
-    // Kernel management
-    .kernel_load = cpu_kernel_load,
-    .kernel_load_binary = cpu_kernel_load_binary,
-    .kernel_destroy = cpu_kernel_destroy,
-    .kernel_dispatch = cpu_kernel_dispatch,
-
-    // Elementwise operations
+    // Tensor ops
     .op_add_f32 = cpu_op_add_f32,
     .op_sub_f32 = cpu_op_sub_f32,
     .op_mul_f32 = cpu_op_mul_f32,
     .op_div_f32 = cpu_op_div_f32,
 
-    // Matrix operations
     .op_matmul_f32 = cpu_op_matmul_f32,
     .op_transpose_f32 = cpu_op_transpose_f32,
 
-    // Reduction operations
     .op_reduce_sum_f32 = cpu_op_reduce_sum_f32,
     .op_reduce_max_f32 = cpu_op_reduce_max_f32,
     .op_reduce_min_f32 = cpu_op_reduce_min_f32,
@@ -2157,11 +2392,9 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     .op_reduce_sum_axis_f32 = cpu_op_reduce_sum_axis_f32,
     .op_reduce_max_axis_f32 = cpu_op_reduce_max_axis_f32,
 
-    // Softmax operations
     .op_softmax_f32 = cpu_op_softmax_f32,
     .op_log_softmax_f32 = cpu_op_log_softmax_f32,
 
-    // Unary operations
     .op_exp_f32 = cpu_op_exp_f32,
     .op_log_f32 = cpu_op_log_f32,
     .op_sqrt_f32 = cpu_op_sqrt_f32,
@@ -2172,62 +2405,58 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     .op_relu_f32 = cpu_op_relu_f32,
     .op_gelu_f32 = cpu_op_gelu_f32,
 
-    // Copy operations
     .op_copy_f32 = cpu_op_copy_f32,
 
-    // Normalization operations
     .op_layer_norm_f32 = cpu_op_layer_norm_f32,
     .op_rms_norm_f32 = cpu_op_rms_norm_f32,
 
-    // NTT operations
+    // NTT
     .op_ntt_forward = cpu_op_ntt_forward,
     .op_ntt_inverse = cpu_op_ntt_inverse,
 
-    // MSM
-    .op_msm = cpu_op_msm,
-
-    // FHE operations
+    // FHE
     .op_poly_mul = cpu_op_poly_mul,
     .op_tfhe_bootstrap = cpu_op_tfhe_bootstrap,
     .op_tfhe_keyswitch = cpu_op_tfhe_keyswitch,
     .op_blind_rotate = cpu_op_blind_rotate,
-    .op_sample_extract = cpu_op_sample_extract,
-    .op_sample_ntt = cpu_op_sample_ntt,
 
-    // Crypto hash operations
+    // Crypto hashes
     .op_poseidon2_hash = cpu_op_poseidon2_hash,
     .op_blake3_hash = cpu_op_blake3_hash,
     .op_keccak256_hash = cpu_op_keccak256_hash,
 
-    // BLS12-381 operations
+    // BLS12-381
     .op_bls12_381_add = cpu_op_bls12_381_add,
     .op_bls12_381_mul = cpu_op_bls12_381_mul,
     .op_bls12_381_pairing = cpu_op_bls12_381_pairing,
 
-    // BN254 operations
+    // BN254
     .op_bn254_add = cpu_op_bn254_add,
     .op_bn254_mul = cpu_op_bn254_mul,
 
-    // KZG operations
+    // MSM
+    .op_msm = cpu_op_msm,
+
+    // KZG
     .op_kzg_commit = cpu_op_kzg_commit,
     .op_kzg_open = cpu_op_kzg_open,
     .op_kzg_verify = cpu_op_kzg_verify,
 
-    // secp256k1 ecrecover
+    // ecrecover
     .op_ecrecover_batch = cpu_op_ecrecover_batch,
 
-    // Post-quantum signatures
-    .op_mldsa_verify_batch = cpu_op_mldsa_verify_batch,
-    .op_mlkem_decapsulate_batch = cpu_op_mlkem_decapsulate_batch,
-    .op_slhdsa_verify_batch = cpu_op_slhdsa_verify_batch,
+    // Post-quantum signatures (FIPS 203/204/205)
+    .op_mldsa_verify_batch       = cpu_op_mldsa_verify_batch,
+    .op_mlkem_decapsulate_batch  = cpu_op_mlkem_decapsulate_batch,
+    .op_slhdsa_verify_batch      = cpu_op_slhdsa_verify_batch,
 
-    // Threshold signatures
+    // Threshold primitives
     .op_ringtail_partial_sign_batch = cpu_op_ringtail_partial_sign_batch,
-    .op_ringtail_combine_batch = cpu_op_ringtail_combine_batch,
-    .op_frost_partial_verify_batch = cpu_op_frost_partial_verify_batch,
-    .op_cggmp21_partial_sign_batch = cpu_op_cggmp21_partial_sign_batch,
+    .op_ringtail_combine_batch      = cpu_op_ringtail_combine_batch,
+    .op_frost_partial_verify_batch  = cpu_op_frost_partial_verify_batch,
+    .op_cggmp21_partial_sign_batch  = cpu_op_cggmp21_partial_sign_batch,
 
-    // Ed25519 / sr25519
+    // Classical Schnorr
     .op_ed25519_verify_batch = cpu_op_ed25519_verify_batch,
     .op_sr25519_verify_batch = cpu_op_sr25519_verify_batch,
 };
@@ -2239,18 +2468,21 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
 extern "C" bool cpu_backend_init(lux_gpu_backend_desc* out) {
     if (!out) return false;
     out->abi_version = LUX_GPU_BACKEND_ABI_VERSION;
+    out->vtbl_size = sizeof(lux_gpu_backend_vtbl);
     out->backend_name = "cpu";
-    out->backend_version = "0.2.0";
-    out->capabilities = LUX_CAP_TENSOR_OPS | LUX_CAP_MATMUL | LUX_CAP_NTT | LUX_CAP_MSM
-                      | LUX_CAP_UNIFIED_MEMORY | LUX_CAP_FHE | LUX_CAP_TFHE
-                      | LUX_CAP_REDUCE | LUX_CAP_SOFTMAX | LUX_CAP_UNARY
-                      | LUX_CAP_NORMALIZATION | LUX_CAP_BN254 | LUX_CAP_KZG
-                      | LUX_CAP_POSEIDON2 | LUX_CAP_BLAKE3 | LUX_CAP_BLIND_ROTATE
-                      | LUX_CAP_POLY_MUL | LUX_CAP_KECCAK256
-                      | LUX_CAP_ECRECOVER
-                      | LUX_CAP_MLDSA | LUX_CAP_MLKEM | LUX_CAP_SLHDSA
-                      | LUX_CAP_RINGTAIL | LUX_CAP_FROST | LUX_CAP_CGGMP21
-                      | LUX_CAP_ED25519 | LUX_CAP_SR25519;
+    out->backend_version = "0.3.0";
+    uint32_t caps = LUX_CAP_TENSOR_OPS | LUX_CAP_MATMUL | LUX_CAP_NTT | LUX_CAP_MSM
+                  | LUX_CAP_UNIFIED_MEMORY | LUX_CAP_FHE | LUX_CAP_TFHE
+                  | LUX_CAP_REDUCE | LUX_CAP_SOFTMAX | LUX_CAP_UNARY
+                  | LUX_CAP_NORMALIZATION | LUX_CAP_BLS12_381 | LUX_CAP_BN254 | LUX_CAP_KZG
+                  | LUX_CAP_POSEIDON2 | LUX_CAP_BLAKE3 | LUX_CAP_BLIND_ROTATE
+                  | LUX_CAP_POLY_MUL | LUX_CAP_KECCAK256 | LUX_CAP_ECRECOVER
+                  | LUX_CAP_RINGTAIL | LUX_CAP_FROST | LUX_CAP_CGGMP21;
+#if LUX_GPU_LINK_CRYPTO
+    caps |= LUX_CAP_MLDSA | LUX_CAP_MLKEM | LUX_CAP_SLHDSA
+          | LUX_CAP_ED25519 | LUX_CAP_SR25519;
+#endif
+    out->capabilities = caps;
     out->vtbl = &cpu_vtbl;
     return true;
 }

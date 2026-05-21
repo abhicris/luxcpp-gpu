@@ -5,6 +5,10 @@
 //
 // Each backend shared library exports one symbol: lux_gpu_backend_init
 // The core library dlopen()s backends and calls this to get the vtable.
+//
+// One vtbl, one cross-backend contract. Each plugin is self-contained — there
+// is no parallel crypto vtbl, no extension struct. Crypto types live in
+// <lux/gpu/crypto.h>. The curve enum lives in <lux/gpu.h> as LuxCurve.
 
 #ifndef LUX_GPU_BACKEND_PLUGIN_H
 #define LUX_GPU_BACKEND_PLUGIN_H
@@ -12,6 +16,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+
+#include "lux/gpu/crypto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,38 +27,29 @@ extern "C" {
 // ABI Version - bump on breaking changes
 // =============================================================================
 
-#define LUX_GPU_BACKEND_ABI_VERSION 2
+// ABI v5: FHE ops take explicit base_log; k=0 and degenerate gadgets are
+// rejected with INVALID_ARGUMENT. CUDA/WGSL bootstrap+blind_rotate now run the
+// canonical CPU PBS body via cpu_fhe_helpers.hpp (no more rotation-only fakes).
+#define LUX_GPU_BACKEND_ABI_VERSION 5
 
 // =============================================================================
 // Forward declarations (opaque handles)
 // =============================================================================
 
 typedef struct LuxBackendContext LuxBackendContext;
-typedef struct LuxBackendBuffer LuxBackendBuffer;
-typedef struct LuxBackendKernel LuxBackendKernel;
+typedef struct LuxBackendBuffer  LuxBackendBuffer;
 
 // =============================================================================
-// Data types (must match lux/gpu.h)
+// Error codes
 // =============================================================================
 
 typedef enum {
-    LUX_DTYPE_FLOAT32 = 0,
-    LUX_DTYPE_FLOAT16 = 1,
-    LUX_DTYPE_BFLOAT16 = 2,
-    LUX_DTYPE_INT32 = 3,
-    LUX_DTYPE_INT64 = 4,
-    LUX_DTYPE_UINT32 = 5,
-    LUX_DTYPE_UINT64 = 6,
-    LUX_DTYPE_BOOL = 7,
-} LuxBackendDtype;
-
-typedef enum {
-    LUX_BACKEND_OK = 0,
+    LUX_BACKEND_OK                    = 0,
     LUX_BACKEND_ERROR_INVALID_ARGUMENT = 1,
-    LUX_BACKEND_ERROR_OUT_OF_MEMORY = 2,
-    LUX_BACKEND_ERROR_NOT_SUPPORTED = 3,
-    LUX_BACKEND_ERROR_DEVICE_LOST = 4,
-    LUX_BACKEND_ERROR_INTERNAL = 5,
+    LUX_BACKEND_ERROR_OUT_OF_MEMORY    = 2,
+    LUX_BACKEND_ERROR_NOT_SUPPORTED    = 3,
+    LUX_BACKEND_ERROR_DEVICE_LOST      = 4,
+    LUX_BACKEND_ERROR_INTERNAL         = 5,
 } LuxBackendError;
 
 typedef struct {
@@ -67,92 +64,49 @@ typedef struct {
 } LuxBackendDeviceInfo;
 
 // =============================================================================
-// Curve type identifiers for elliptic curve operations
-// Use LuxCurve from lux/gpu.h - values must match:
-//   LUX_CURVE_BLS12_381 = 0
-//   LUX_CURVE_BN254     = 1
-//   LUX_CURVE_SECP256K1 = 2
-//   LUX_CURVE_ED25519   = 3
-// =============================================================================
-
-// =============================================================================
-// Backend Virtual Table
+// Backend vtbl — the single cross-backend contract.
+//
+// Layout: lifecycle -> device info -> sync -> buffers -> tensor ops ->
+// FHE/NTT -> crypto. No designated initializers required; missing trailing
+// fields are nullptr by virtue of static zero-init in the plugin.
 // =============================================================================
 
 typedef struct lux_gpu_backend_vtbl {
-    // Lifecycle
+    // -------- Lifecycle --------
     LuxBackendContext* (*create_context)(int device_index);
-    void (*destroy_context)(LuxBackendContext* ctx);
+    void               (*destroy_context)(LuxBackendContext* ctx);
 
-    // Device info
+    // -------- Device info & sync --------
     LuxBackendError (*get_device_count)(int* count);
     LuxBackendError (*get_device_info)(LuxBackendContext* ctx, LuxBackendDeviceInfo* info);
-
-    // Synchronization
     LuxBackendError (*sync)(LuxBackendContext* ctx);
 
-    // Buffer management
+    // -------- Buffer management --------
     LuxBackendBuffer* (*buffer_alloc)(LuxBackendContext* ctx, size_t bytes);
     LuxBackendBuffer* (*buffer_alloc_with_data)(LuxBackendContext* ctx, const void* data, size_t bytes);
-    void (*buffer_free)(LuxBackendContext* ctx, LuxBackendBuffer* buf);
-    LuxBackendError (*buffer_copy_to_host)(LuxBackendContext* ctx, LuxBackendBuffer* buf, void* dst, size_t bytes);
-    LuxBackendError (*buffer_copy_from_host)(LuxBackendContext* ctx, LuxBackendBuffer* buf, const void* src, size_t bytes);
-    void* (*buffer_get_host_ptr)(LuxBackendContext* ctx, LuxBackendBuffer* buf);  // For unified memory
+    void              (*buffer_free)(LuxBackendContext* ctx, LuxBackendBuffer* buf);
+    LuxBackendError   (*buffer_copy_to_host)(LuxBackendContext* ctx, LuxBackendBuffer* buf, void* dst, size_t bytes);
+    LuxBackendError   (*buffer_copy_from_host)(LuxBackendContext* ctx, LuxBackendBuffer* buf, const void* src, size_t bytes);
+    void*             (*buffer_get_host_ptr)(LuxBackendContext* ctx, LuxBackendBuffer* buf);
 
-    // Kernel management (for custom kernels)
-    LuxBackendKernel* (*kernel_load)(LuxBackendContext* ctx, const char* source, const char* entry_point);
-    LuxBackendKernel* (*kernel_load_binary)(LuxBackendContext* ctx, const void* binary, size_t size, const char* entry_point);
-    void (*kernel_destroy)(LuxBackendContext* ctx, LuxBackendKernel* kernel);
-
-    // Kernel dispatch
-    LuxBackendError (*kernel_dispatch)(
-        LuxBackendContext* ctx,
-        LuxBackendKernel* kernel,
-        uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
-        uint32_t block_x, uint32_t block_y, uint32_t block_z,
-        LuxBackendBuffer** buffers, int num_buffers
-    );
-
-    // ==========================================================================
-    // Elementwise Operations
-    // ==========================================================================
-
+    // -------- Tensor ops (f32) --------
     LuxBackendError (*op_add_f32)(LuxBackendContext* ctx, LuxBackendBuffer* a, LuxBackendBuffer* b, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_sub_f32)(LuxBackendContext* ctx, LuxBackendBuffer* a, LuxBackendBuffer* b, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_mul_f32)(LuxBackendContext* ctx, LuxBackendBuffer* a, LuxBackendBuffer* b, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_div_f32)(LuxBackendContext* ctx, LuxBackendBuffer* a, LuxBackendBuffer* b, LuxBackendBuffer* out, size_t n);
 
-    // ==========================================================================
-    // Matrix Operations
-    // ==========================================================================
-
     LuxBackendError (*op_matmul_f32)(LuxBackendContext* ctx, LuxBackendBuffer* a, LuxBackendBuffer* b, LuxBackendBuffer* out, int M, int K, int N);
     LuxBackendError (*op_transpose_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, int rows, int cols);
 
-    // ==========================================================================
-    // Reduction Operations
-    // ==========================================================================
-
-    // Full array reductions (n elements -> 1 scalar)
     LuxBackendError (*op_reduce_sum_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_reduce_max_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_reduce_min_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_reduce_mean_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
-
-    // Axis reductions (outer_size x inner_size -> outer_size)
     LuxBackendError (*op_reduce_sum_axis_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t outer_size, size_t inner_size);
     LuxBackendError (*op_reduce_max_axis_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t outer_size, size_t inner_size);
 
-    // ==========================================================================
-    // Softmax Operations
-    // ==========================================================================
-
     LuxBackendError (*op_softmax_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t batch_size, size_t dim);
     LuxBackendError (*op_log_softmax_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t batch_size, size_t dim);
-
-    // ==========================================================================
-    // Unary Operations
-    // ==========================================================================
 
     LuxBackendError (*op_exp_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_log_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
@@ -164,399 +118,311 @@ typedef struct lux_gpu_backend_vtbl {
     LuxBackendError (*op_relu_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
     LuxBackendError (*op_gelu_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, size_t n);
 
-    // ==========================================================================
-    // Copy Operations
-    // ==========================================================================
-
     LuxBackendError (*op_copy_f32)(LuxBackendContext* ctx, LuxBackendBuffer* src, LuxBackendBuffer* dst, size_t n);
-
-    // ==========================================================================
-    // Normalization Operations
-    // ==========================================================================
 
     LuxBackendError (*op_layer_norm_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, LuxBackendBuffer* gamma, LuxBackendBuffer* beta, size_t batch_size, size_t dim, float eps);
     LuxBackendError (*op_rms_norm_f32)(LuxBackendContext* ctx, LuxBackendBuffer* in, LuxBackendBuffer* out, LuxBackendBuffer* weight, size_t batch_size, size_t dim, float eps);
 
-    // ==========================================================================
-    // NTT Operations (for FHE/ZK)
-    // ==========================================================================
+    // -------- NTT (host-pointer interface; backend manages staging) --------
     LuxBackendError (*op_ntt_forward)(LuxBackendContext* ctx, uint64_t* data, size_t n, uint64_t modulus);
     LuxBackendError (*op_ntt_inverse)(LuxBackendContext* ctx, uint64_t* data, size_t n, uint64_t modulus);
 
-    // MSM operations (for ZK)
-    LuxBackendError (*op_msm)(LuxBackendContext* ctx, const void* scalars, const void* points, void* result, size_t n, int curve_type);
-
-    // ==========================================================================
-    // FHE Operations (Fully Homomorphic Encryption)
-    // ==========================================================================
-
-    // Polynomial multiplication via NTT: result = a * b mod (X^n + 1) mod q
+    // -------- FHE (host-pointer interface; backend manages staging) --------
     LuxBackendError (*op_poly_mul)(
         LuxBackendContext* ctx,
-        const uint64_t* a,
-        const uint64_t* b,
-        uint64_t* result,
-        size_t n,
-        uint64_t modulus
+        const uint64_t* a, const uint64_t* b, uint64_t* result,
+        size_t n, uint64_t modulus
     );
 
-    // TFHE programmable bootstrap: evaluates LUT on encrypted input
+    // TFHE-AP programmable bootstrap. BSK layout per input LWE coordinate:
+    //   [n_lwe][(k+1)*l][k+1][N] uint64_t  (TRGSW row-major).
+    // Gadget contract: B = 2^base_log; the caller MUST choose (l, base_log)
+    // so that l × base_log ≤ log2(q). Otherwise q / B^l collapses to zero on
+    // the bottom row and that gadget level encrypts only noise. Backends
+    // reject l × base_log > 64 with INVALID_ARGUMENT.
+    // k = 0 is rejected: lwe_out length is documented as k*N + 1 = 1 yet the
+    // sample-extract writes N entries — silent OOB. INVALID_ARGUMENT instead.
     LuxBackendError (*op_tfhe_bootstrap)(
         LuxBackendContext* ctx,
-        const uint64_t* lwe_in,       // Input LWE [n_lwe + 1]
-        uint64_t* lwe_out,            // Output LWE [N + 1]
-        const uint64_t* bsk,          // Bootstrapping key
-        const uint64_t* test_poly,    // Test polynomial (LUT)
-        uint32_t n_lwe,               // Input LWE dimension
-        uint32_t N,                   // GLWE polynomial degree
-        uint32_t k,                   // GLWE dimension
-        uint32_t l,                   // Decomposition levels
-        uint64_t q                    // Modulus
+        const uint64_t* lwe_in, uint64_t* lwe_out,
+        const uint64_t* bsk, const uint64_t* test_poly,
+        uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l,
+        uint32_t base_log, uint64_t q
     );
 
-    // TFHE key switching: changes LWE key
+    // TFHE keyswitch. KSK rows encode an LWE encryption (under the OUT key)
+    // of  −s_{in_idx} · q / B^{level+1}  where B = 2^base_log and
+    // s_{in_idx} is the IN secret-key coordinate. Accumulating
+    // +digit · KSK[in_idx][level] over the signed-base-B decomposition of
+    // lwe_in[in_idx] yields the keyswitched ciphertext under the OUT key.
+    // Callers MUST follow this convention.
     LuxBackendError (*op_tfhe_keyswitch)(
         LuxBackendContext* ctx,
-        const uint64_t* lwe_in,       // Input LWE [n_in + 1]
-        uint64_t* lwe_out,            // Output LWE [n_out + 1]
-        const uint64_t* ksk,          // Key switching key
-        uint32_t n_in,                // Input dimension
-        uint32_t n_out,               // Output dimension
-        uint32_t l,                   // Decomposition levels
-        uint32_t base_log,            // Base log
-        uint64_t q                    // Modulus
+        const uint64_t* lwe_in, uint64_t* lwe_out,
+        const uint64_t* ksk,
+        uint32_t n_in, uint32_t n_out, uint32_t l, uint32_t base_log, uint64_t q
     );
 
-    // Blind rotation: rotates polynomial accumulator by encrypted amount
+    // AP-style blind rotation. Same gadget contract as op_tfhe_bootstrap.
     LuxBackendError (*op_blind_rotate)(
         LuxBackendContext* ctx,
-        uint64_t* acc,                // Accumulator GLWE [(k+1) * N]
-        const uint64_t* bsk,          // Bootstrapping key
-        const uint64_t* lwe_a,        // LWE 'a' coefficients [n_lwe]
-        uint32_t n_lwe,               // LWE dimension
-        uint32_t N,                   // GLWE polynomial degree
-        uint32_t k,                   // GLWE dimension
-        uint32_t l,                   // Decomposition levels
-        uint64_t q                    // Modulus
+        uint64_t* acc, const uint64_t* bsk, const uint64_t* lwe_a,
+        uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l,
+        uint32_t base_log, uint64_t q
     );
 
-    // Sample extraction: extracts LWE from GLWE at position 0
-    LuxBackendError (*op_sample_extract)(
-        LuxBackendContext* ctx,
-        const uint64_t* glwe,         // Input GLWE [(k+1) * N]
-        uint64_t* lwe,                // Output LWE [N + 1]
-        uint32_t N,                   // Polynomial degree
-        uint32_t k,                   // GLWE dimension
-        uint64_t q                    // Modulus
-    );
-
-    // Sample polynomial in NTT domain with discrete Gaussian noise
-    LuxBackendError (*op_sample_ntt)(
-        LuxBackendContext* ctx,
-        uint64_t* output,             // Output polynomial in NTT domain
-        size_t n,                     // Polynomial degree
-        uint64_t modulus,             // Prime modulus
-        double sigma,                 // Standard deviation for Gaussian
-        uint64_t seed                 // RNG seed
-    );
-
-    // ==========================================================================
-    // Crypto: Hash Operations
-    // ==========================================================================
-
-    // Poseidon2 hash (algebraic hash for ZK)
+    // -------- Crypto: hashes --------
     LuxBackendError (*op_poseidon2_hash)(
         LuxBackendContext* ctx,
-        const uint64_t* inputs,       // Input field elements [num_hashes * rate]
-        uint64_t* outputs,            // Output hashes [num_hashes]
-        size_t rate,                  // Poseidon rate parameter
-        size_t num_hashes             // Number of parallel hashes
+        const uint64_t* inputs, uint64_t* outputs,
+        size_t rate, size_t num_hashes
     );
 
-    // BLAKE3 hash
     LuxBackendError (*op_blake3_hash)(
         LuxBackendContext* ctx,
-        const uint8_t* inputs,        // Input data (concatenated)
-        uint8_t* outputs,             // Output 32-byte hashes [num_hashes * 32]
-        const size_t* input_lens,     // Length of each input
-        size_t num_hashes             // Number of parallel hashes
+        const uint8_t* inputs, uint8_t* outputs,
+        const size_t* input_lens, size_t num_hashes
     );
 
-    // Keccak-256 hash (Ethereum variant)
     LuxBackendError (*op_keccak256_hash)(
         LuxBackendContext* ctx,
-        const uint8_t* inputs,        // Input data (concatenated)
-        uint8_t* outputs,             // Output 32-byte hashes [num_inputs * 32]
-        const size_t* input_lens,     // Length of each input
-        size_t num_inputs             // Number of parallel hashes
+        const uint8_t* inputs, uint8_t* outputs,
+        const size_t* input_lens, size_t num_inputs
     );
 
-    // ==========================================================================
-    // Crypto: BLS12-381 Curve Operations
-    // ==========================================================================
-
-    // Point addition (G1 or G2)
+    // -------- Crypto: BLS12-381 (G1 or G2 selected by is_g2) --------
     LuxBackendError (*op_bls12_381_add)(
         LuxBackendContext* ctx,
-        const void* a,                // Points (G1 or G2)
-        const void* b,                // Points (G1 or G2)
-        void* out,                    // Sum points
-        size_t n,                     // Number of point pairs
-        bool is_g2                    // true for G2, false for G1
+        const void* a, const void* b, void* out, size_t n, bool is_g2
     );
-
-    // Scalar multiplication (G1 or G2)
     LuxBackendError (*op_bls12_381_mul)(
         LuxBackendContext* ctx,
-        const void* points,           // Points (G1 or G2)
-        const void* scalars,          // Scalar field elements
-        void* out,                    // Product points
-        size_t n,                     // Number of operations
-        bool is_g2                    // true for G2, false for G1
+        const void* points, const void* scalars, void* out, size_t n, bool is_g2
     );
-
-    // Pairing computation (multi-pairing supported)
     LuxBackendError (*op_bls12_381_pairing)(
         LuxBackendContext* ctx,
-        const void* g1_points,        // G1 points
-        const void* g2_points,        // G2 points
-        void* out,                    // Pairing result (Gt element)
-        size_t n                      // Number of pairings (multi-pairing)
+        const void* g1_points, const void* g2_points, void* out, size_t n
     );
 
-    // ==========================================================================
-    // Crypto: BN254 Curve Operations
-    // ==========================================================================
-
-    // Point addition (G1 or G2)
+    // -------- Crypto: BN254 (G1 or G2 selected by is_g2) --------
     LuxBackendError (*op_bn254_add)(
         LuxBackendContext* ctx,
-        const void* a,                // Points
-        const void* b,                // Points
-        void* out,                    // Sum points
-        size_t n,                     // Number of point pairs
-        bool is_g2                    // true for G2, false for G1
+        const void* a, const void* b, void* out, size_t n, bool is_g2
     );
-
-    // Scalar multiplication (G1 or G2)
     LuxBackendError (*op_bn254_mul)(
         LuxBackendContext* ctx,
-        const void* points,           // Points
-        const void* scalars,          // Scalar field elements
-        void* out,                    // Product points
-        size_t n,                     // Number of operations
-        bool is_g2                    // true for G2, false for G1
+        const void* points, const void* scalars, void* out, size_t n, bool is_g2
     );
 
-    // ==========================================================================
-    // Crypto: KZG Polynomial Commitments
-    // ==========================================================================
+    // -------- Crypto: MSM (curve_type is LuxCurve from <lux/gpu.h>) --------
+    LuxBackendError (*op_msm)(
+        LuxBackendContext* ctx,
+        const void* scalars, const void* points, void* result,
+        size_t n, int curve_type
+    );
 
-    // Commit to polynomial using SRS
+    // -------- Crypto: KZG polynomial commitments --------
     LuxBackendError (*op_kzg_commit)(
         LuxBackendContext* ctx,
-        const void* coeffs,           // Polynomial coefficients (field elements)
-        const void* srs,              // SRS G1 points (powers of tau)
-        void* commitment,             // Output commitment point
-        size_t degree,                // Polynomial degree
-        int curve_type                // LuxCurveType
+        const void* coeffs, const void* srs, void* commitment,
+        size_t degree, int curve_type
     );
-
-    // Open commitment at evaluation point
     LuxBackendError (*op_kzg_open)(
         LuxBackendContext* ctx,
-        const void* coeffs,           // Polynomial coefficients
-        const void* srs,              // SRS G1 points
-        const void* point,            // Evaluation point (field element)
-        void* proof,                  // Output proof (point)
-        size_t degree,                // Polynomial degree
-        int curve_type                // LuxCurveType
+        const void* coeffs, const void* srs, const void* point, void* proof,
+        size_t degree, int curve_type
     );
-
-    // Verify KZG opening proof
     LuxBackendError (*op_kzg_verify)(
         LuxBackendContext* ctx,
-        const void* commitment,       // Commitment point
-        const void* proof,            // Proof point
-        const void* point,            // Evaluation point
-        const void* value,            // Claimed evaluation
-        const void* srs_g2,           // G2 element from SRS
-        bool* result,                 // Verification result
-        int curve_type                // LuxCurveType
+        const void* commitment, const void* proof,
+        const void* point, const void* value, const void* srs_g2,
+        bool* result, int curve_type
     );
 
-    // ==========================================================================
-    // Crypto: secp256k1 ECDSA Recovery (Ethereum ecrecover)
-    // ==========================================================================
-
-    // Batch ecrecover: recover Ethereum addresses from ECDSA signatures.
-    // signatures: array of packed (r, s, v, msg_hash) tuples (128 bytes each)
-    // addresses: output array of 20-byte Ethereum addresses (32 bytes each, padded)
-    // num_signatures: number of signatures to process
+    // -------- Crypto: secp256k1 ecrecover (Ethereum) --------
     LuxBackendError (*op_ecrecover_batch)(
         LuxBackendContext* ctx,
-        const void* signatures,       // LuxEcrecoverInput[num_signatures]
-        void* addresses,              // LuxEcrecoverOutput[num_signatures]
-        size_t num_signatures
+        const void* signatures, void* addresses, size_t num_signatures
     );
 
-    // ==========================================================================
-    // Crypto: Post-Quantum Signatures
-    // ==========================================================================
-
-    // ML-DSA-65 batch verification
+    // -------- Crypto: Post-quantum signatures (FIPS 203/204/205) --------
+    //
+    // ML-DSA-65 (Dilithium3) batch verify. pubkeys: 1952B each, signatures:
+    // 3293B each (variable, padded to fixed stride by caller), messages:
+    // arbitrary pre-hashed digests (each entry is one msg with paired length).
+    // results[i] = true iff verification succeeded.
     LuxBackendError (*op_mldsa_verify_batch)(
         LuxBackendContext* ctx,
-        const void* pubkeys,          // MLDSAPublicKey[count]
-        const void* messages,         // MLDSAMessage[count]
-        const void* signatures,       // MLDSASignature[count]
-        uint32_t* results,            // 1=valid, 0=invalid
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* messages,
+        const uint8_t* const* signatures,
+        bool* results,
         size_t count
     );
 
-    // ML-KEM-768 batch decapsulation
+    // ML-KEM-768 (Kyber768) batch decapsulation. secret_keys: 2400B each,
+    // ciphertexts: 1088B each, shared_secrets: 32B each (output).
     LuxBackendError (*op_mlkem_decapsulate_batch)(
         LuxBackendContext* ctx,
-        const void* secret_keys,      // MLKEMSecretKey[count]
-        const void* ciphertexts,      // MLKEMCiphertext[count]
-        void* shared_secrets,         // 32 bytes per output
+        const uint8_t* const* secret_keys,
+        const uint8_t* const* ciphertexts,
+        uint8_t** shared_secrets,
         size_t count
     );
 
-    // SLH-DSA batch verification
+    // SLH-DSA (SPHINCS+) batch verify. SHA2-128f mode by convention: pubkeys
+    // 32B, sigs ~17088B. results[i] = true iff verification succeeded.
     LuxBackendError (*op_slhdsa_verify_batch)(
         LuxBackendContext* ctx,
-        const void* pubkeys,
-        const void* messages,
-        const void* signatures,
-        uint32_t* results,
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* messages,
+        const uint8_t* const* signatures,
+        bool* results,
         size_t count
     );
 
-    // ==========================================================================
-    // Crypto: Threshold Signatures
-    // ==========================================================================
-
-    // Ringtail partial signing
+    // -------- Crypto: Threshold signature primitives --------
+    //
+    // Ringtail lattice-based threshold: per-party partial signing pass.
+    // shares: 1024B each (per-party secret share), messages: 32B each,
+    // partial_sigs: 1024B each (output). Returns NOT_SUPPORTED on backends
+    // that do not implement the full ceremony pipeline.
     LuxBackendError (*op_ringtail_partial_sign_batch)(
         LuxBackendContext* ctx,
-        const void* shares,
-        const void* messages,
-        void* partial_sigs,
+        const uint8_t* const* shares,
+        const uint8_t* const* messages,
+        uint8_t** partial_sigs,
         size_t count
     );
 
-    // Ringtail combine partial signatures
+    // Ringtail threshold combine: merge `threshold` partial sigs into one
+    // combined signature using Lagrange interpolation coefficients.
     LuxBackendError (*op_ringtail_combine_batch)(
         LuxBackendContext* ctx,
-        const void* partial_sigs,
+        const uint8_t* const* partial_sigs,
         const int32_t* lagrange_coeffs,
-        void* combined_sigs,
+        uint8_t** combined_sigs,
         size_t threshold,
         size_t count
     );
 
-    // FROST partial verification
+    // FROST threshold Schnorr partial-signature verification. commitments:
+    // 66B each, signatures: 32B each, pubkeys: 33B each, challenges: 32B
+    // each (pre-computed c*lambda_i scalars).
     LuxBackendError (*op_frost_partial_verify_batch)(
         LuxBackendContext* ctx,
-        const void* commitments,
-        const void* signatures,
-        const void* pubkeys,
-        const void* challenges,
-        uint32_t* results,
+        const uint8_t* const* commitments,
+        const uint8_t* const* signatures,
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* challenges,
+        bool* results,
         size_t count
     );
 
-    // CGGMP21 partial signing
+    // CGGMP21 threshold ECDSA partial-signing pass. Each entry packs:
+    // k_share[32] || chi_share[32] || msg_hash[32] || gamma_share[32].
+    // r_x is the x-coordinate of the combined nonce R shared across the
+    // batch. partial_sigs[i] is the per-party sigma_i (32B).
     LuxBackendError (*op_cggmp21_partial_sign_batch)(
         LuxBackendContext* ctx,
-        const void* inputs,
-        const void* r_x,
-        void* partial_sigs,
+        const uint8_t* const* inputs,
+        const uint8_t* r_x,
+        uint8_t** partial_sigs,
         size_t count
     );
 
-    // ==========================================================================
-    // Crypto: Ed25519 / sr25519
-    // ==========================================================================
-
-    // Ed25519 batch verification
+    // -------- Crypto: Classical Schnorr (Ed25519 / sr25519) --------
+    //
+    // Ed25519 (RFC 8032) batch verify. Messages are 64-byte digests by
+    // contract (host pre-hashes if larger; consumers must commit to a
+    // fixed-width input). pubkeys: 32B each, signatures: 64B each,
+    // results[i] = true iff verify(pk, msg, sig) succeeds.
     LuxBackendError (*op_ed25519_verify_batch)(
         LuxBackendContext* ctx,
-        const void* pubkeys,
-        const void* messages,
-        const void* signatures,
-        uint32_t* results,
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* messages,
+        const uint8_t* const* signatures,
+        bool* results,
         size_t count
     );
 
-    // sr25519 batch verification
+    // sr25519 (Schnorrkel/Ristretto255) batch verify. Same shape and
+    // 64-byte message contract as Ed25519, but uses the Substrate-style
+    // schnorrkel transcript.
     LuxBackendError (*op_sr25519_verify_batch)(
         LuxBackendContext* ctx,
-        const void* pubkeys,
-        const void* messages,
-        const void* signatures,
-        uint32_t* results,
+        const uint8_t* const* pubkeys,
+        const uint8_t* const* messages,
+        const uint8_t* const* signatures,
+        bool* results,
         size_t count
     );
-
 } lux_gpu_backend_vtbl;
 
 // =============================================================================
 // Backend Descriptor (returned by plugin init)
+//
+// vtbl_size is a hard-required cookie that lets the loader detect a plugin
+// that lies about its abi_version while shipping a truncated vtable. Each
+// plugin MUST set this to sizeof(lux_gpu_backend_vtbl) as compiled against
+// THIS header. The loader MUST reject any plugin whose vtbl_size does not
+// match the consumer's compile-time sizeof. This protects consumers from
+// reading past the end of an undersized vtable and dispatching through a
+// junk function pointer.
 // =============================================================================
 
 typedef struct {
-    uint32_t abi_version;           // Must be LUX_GPU_BACKEND_ABI_VERSION
-    const char* backend_name;       // "cpu" | "metal" | "cuda" | "webgpu"
-    const char* backend_version;    // e.g., "0.1.0"
-    uint32_t capabilities;          // Bitmask of supported features
-    const lux_gpu_backend_vtbl* vtbl;
+    uint32_t                     abi_version;     // Must be LUX_GPU_BACKEND_ABI_VERSION
+    uint32_t                     vtbl_size;       // Must equal sizeof(lux_gpu_backend_vtbl)
+    const char*                  backend_name;    // "cpu" | "metal" | "cuda" | "webgpu"
+    const char*                  backend_version; // e.g., "0.1.0"
+    uint32_t                     capabilities;    // Bitmask of supported features
+    const lux_gpu_backend_vtbl*  vtbl;
 } lux_gpu_backend_desc;
 
-// Capability flags
-#define LUX_CAP_TENSOR_OPS      (1 << 0)   // Basic tensor ops (add, sub, mul, div)
-#define LUX_CAP_MATMUL          (1 << 1)   // Matrix multiplication
-#define LUX_CAP_NTT             (1 << 2)   // NTT operations
-#define LUX_CAP_MSM             (1 << 3)   // Multi-scalar multiplication
-#define LUX_CAP_CUSTOM_KERNELS  (1 << 4)   // Custom kernel loading
-#define LUX_CAP_UNIFIED_MEMORY  (1 << 5)   // Unified memory support
-#define LUX_CAP_FHE             (1 << 6)   // Fully homomorphic encryption
-#define LUX_CAP_TFHE            (1 << 7)   // TFHE bootstrap/keyswitch
-#define LUX_CAP_REDUCE          (1 << 8)   // Reduction ops (sum, max, min, mean)
-#define LUX_CAP_SOFTMAX         (1 << 9)   // Softmax and log-softmax
-#define LUX_CAP_UNARY           (1 << 10)  // Unary ops (exp, log, sqrt, tanh, etc.)
-#define LUX_CAP_NORMALIZATION   (1 << 11)  // Layer norm, RMS norm
-#define LUX_CAP_BLS12_381       (1 << 12)  // BLS12-381 curve operations
-#define LUX_CAP_BN254           (1 << 13)  // BN254 curve operations
-#define LUX_CAP_KZG             (1 << 14)  // KZG polynomial commitments
-#define LUX_CAP_POSEIDON2       (1 << 15)  // Poseidon2 hash
-#define LUX_CAP_BLAKE3          (1 << 16)  // BLAKE3 hash
-#define LUX_CAP_BLIND_ROTATE    (1 << 17)  // Blind rotation
-#define LUX_CAP_POLY_MUL        (1 << 18)  // Polynomial multiplication
-#define LUX_CAP_KECCAK256       (1 << 19)  // Keccak-256 hash (Ethereum)
-#define LUX_CAP_ECRECOVER       (1 << 20)  // secp256k1 ECDSA recovery (Ethereum ecrecover)
-#define LUX_CAP_MLDSA           (1 << 21)  // ML-DSA-65 (FIPS 204) signature verification
-#define LUX_CAP_MLKEM           (1 << 22)  // ML-KEM-768 (FIPS 203) key encapsulation
-#define LUX_CAP_SLHDSA          (1 << 23)  // SLH-DSA (FIPS 205) hash-based signatures
-#define LUX_CAP_RINGTAIL        (1 << 24)  // Ringtail lattice-based threshold signatures
-#define LUX_CAP_FROST           (1 << 25)  // FROST threshold Schnorr signatures
-#define LUX_CAP_CGGMP21         (1 << 26)  // CGGMP21 threshold ECDSA
-#define LUX_CAP_ED25519         (1 << 27)  // Ed25519 EdDSA
-#define LUX_CAP_SR25519         (1 << 28)  // sr25519 Schnorrkel/Ristretto255
+// =============================================================================
+// Capability flags (advisory, for feature gating in consumers)
+// =============================================================================
+
+#define LUX_CAP_TENSOR_OPS      (1u << 0)
+#define LUX_CAP_MATMUL          (1u << 1)
+#define LUX_CAP_NTT             (1u << 2)
+#define LUX_CAP_MSM             (1u << 3)
+#define LUX_CAP_UNIFIED_MEMORY  (1u << 4)
+#define LUX_CAP_FHE             (1u << 5)
+#define LUX_CAP_TFHE            (1u << 6)
+#define LUX_CAP_REDUCE          (1u << 7)
+#define LUX_CAP_SOFTMAX         (1u << 8)
+#define LUX_CAP_UNARY           (1u << 9)
+#define LUX_CAP_NORMALIZATION   (1u << 10)
+#define LUX_CAP_BLS12_381       (1u << 11)
+#define LUX_CAP_BN254           (1u << 12)
+#define LUX_CAP_KZG             (1u << 13)
+#define LUX_CAP_POSEIDON2       (1u << 14)
+#define LUX_CAP_BLAKE3          (1u << 15)
+#define LUX_CAP_KECCAK256       (1u << 16)
+#define LUX_CAP_ECRECOVER       (1u << 17)
+#define LUX_CAP_BLIND_ROTATE    (1u << 18)
+#define LUX_CAP_POLY_MUL        (1u << 19)
+#define LUX_CAP_MLDSA           (1u << 20)
+#define LUX_CAP_MLKEM           (1u << 21)
+#define LUX_CAP_SLHDSA          (1u << 22)
+#define LUX_CAP_RINGTAIL        (1u << 23)
+#define LUX_CAP_FROST           (1u << 24)
+#define LUX_CAP_CGGMP21         (1u << 25)
+#define LUX_CAP_ED25519         (1u << 26)
+#define LUX_CAP_SR25519         (1u << 27)
 
 // =============================================================================
 // Plugin Entry Point
 // =============================================================================
 
-// Every backend shared library must export this symbol
-// Returns true on success, false if backend unavailable on this system
+// Every backend shared library must export this symbol.
+// Returns true on success, false if backend unavailable on this system.
 typedef bool (*lux_gpu_backend_init_fn)(lux_gpu_backend_desc* out);
 
-// Symbol name to dlopen
 #define LUX_GPU_BACKEND_INIT_SYMBOL "lux_gpu_backend_init"
 
-// Macro to declare the entry point
 #ifdef _WIN32
 #define LUX_GPU_BACKEND_EXPORT __declspec(dllexport)
 #else
@@ -564,15 +430,13 @@ typedef bool (*lux_gpu_backend_init_fn)(lux_gpu_backend_desc* out);
 #endif
 
 #ifdef __cplusplus
-#define LUX_GPU_DECLARE_BACKEND(init_func) \
-    extern "C" LUX_GPU_BACKEND_EXPORT bool lux_gpu_backend_init(lux_gpu_backend_desc* out) { \
-        return init_func(out); \
-    }
+#define LUX_GPU_DECLARE_BACKEND(init_func)                                     \
+    extern "C" LUX_GPU_BACKEND_EXPORT bool                                     \
+    lux_gpu_backend_init(lux_gpu_backend_desc* out) { return init_func(out); }
 #else
-#define LUX_GPU_DECLARE_BACKEND(init_func) \
-    LUX_GPU_BACKEND_EXPORT bool lux_gpu_backend_init(lux_gpu_backend_desc* out) { \
-        return init_func(out); \
-    }
+#define LUX_GPU_DECLARE_BACKEND(init_func)                                     \
+    LUX_GPU_BACKEND_EXPORT bool                                                \
+    lux_gpu_backend_init(lux_gpu_backend_desc* out) { return init_func(out); }
 #endif
 
 #ifdef __cplusplus

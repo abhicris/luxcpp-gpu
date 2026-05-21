@@ -854,10 +854,12 @@ void test_msm(LuxGPU* gpu) {
     TEST("lux_msm: BN254 basic");
     {
         // Minimal test: 1 scalar-point pair
-        // Point and scalar sizes depend on curve
+        // BN254 MSM: scalars = U256 (32 B), points = G1Affine254 (64 B),
+        // output = G1Projective254 (96 B = 3 × U256). Backends write exactly
+        // sizeof(LuxG1Projective254) to result.
         uint8_t scalar[32] = {1};  // Scalar = 1
-        uint8_t point[64] = {0};   // Generator point (placeholder)
-        uint8_t result[64] = {0};
+        uint8_t point[64] = {0};   // G1Affine254 (placeholder, infinity)
+        uint8_t result[96] = {0};  // G1Projective254
 
         LuxError err = lux_msm(gpu, scalar, point, result, 1, LUX_CURVE_BN254);
         if (err == LUX_OK) {
@@ -881,9 +883,10 @@ void test_curve_ops(LuxGPU* gpu) {
 
     TEST("lux_bls12_381_add: point addition");
     {
-        uint8_t a[96] = {0};  // G1 point (placeholder)
-        uint8_t b[96] = {0};
-        uint8_t out[96] = {0};
+        // G1Projective381 = 3 × Fp384 = 3 × 48 = 144 bytes
+        uint8_t a[144] = {0};
+        uint8_t b[144] = {0};
+        uint8_t out[144] = {0};
 
         LuxError err = lux_bls12_381_add(gpu, a, b, out, 1, false);
         if (err == LUX_OK) {
@@ -898,9 +901,10 @@ void test_curve_ops(LuxGPU* gpu) {
 
     TEST("lux_bls12_381_mul: scalar multiplication");
     {
-        uint8_t point[96] = {0};
+        // G1Projective381 = 3 × Fp384 = 3 × 48 = 144 bytes
+        uint8_t point[144] = {0};
         uint8_t scalar[32] = {1};
-        uint8_t out[96] = {0};
+        uint8_t out[144] = {0};
 
         LuxError err = lux_bls12_381_mul(gpu, point, scalar, out, 1, false);
         if (err == LUX_OK) {
@@ -915,9 +919,11 @@ void test_curve_ops(LuxGPU* gpu) {
 
     TEST("lux_bls12_381_pairing: basic pairing");
     {
+        // BLS12-381 pairing output is GT = Fp12 = 12 × Fp384 = 576 bytes.
+        // g1 = G1 uncompressed (96 B), g2 = G2 uncompressed (192 B).
         uint8_t g1[96] = {0};
         uint8_t g2[192] = {0};
-        uint8_t out[384] = {0};
+        uint8_t out[576] = {0};
 
         LuxError err = lux_bls12_381_pairing(gpu, g1, g2, out, 1);
         if (err == LUX_OK) {
@@ -932,9 +938,10 @@ void test_curve_ops(LuxGPU* gpu) {
 
     TEST("lux_bn254_add: point addition");
     {
-        uint8_t a[64] = {0};
-        uint8_t b[64] = {0};
-        uint8_t out[64] = {0};
+        // G1Projective254 = 3 × Scalar256 = 3 × 32 = 96 bytes
+        uint8_t a[96] = {0};
+        uint8_t b[96] = {0};
+        uint8_t out[96] = {0};
 
         LuxError err = lux_bn254_add(gpu, a, b, out, 1, false);
         if (err == LUX_OK) {
@@ -949,9 +956,10 @@ void test_curve_ops(LuxGPU* gpu) {
 
     TEST("lux_bn254_mul: scalar multiplication");
     {
-        uint8_t point[64] = {0};
+        // G1Projective254 = 3 × Scalar256 = 3 × 32 = 96 bytes
+        uint8_t point[96] = {0};
         uint8_t scalar[32] = {1};
-        uint8_t out[64] = {0};
+        uint8_t out[96] = {0};
 
         LuxError err = lux_bn254_mul(gpu, point, scalar, out, 1, false);
         if (err == LUX_OK) {
@@ -1087,16 +1095,18 @@ void test_tfhe_ops(LuxGPU* gpu) {
         const uint32_t N = 1024;
         const uint32_t k = 1;
         const uint32_t l = 2;
+        const uint32_t base_log = 8;
         const uint64_t q = 0xFFFFFFFF00000001ULL;
 
         std::vector<uint64_t> lwe_in(n_lwe + 1, 0);
-        std::vector<uint64_t> lwe_out(N + 1, 0);
-        std::vector<uint64_t> bsk(n_lwe * (k + 1) * l * N * 2, 0);
+        std::vector<uint64_t> lwe_out((size_t)k * N + 1, 0);
+        // Canonical TRGSW shape: [n_lwe][(k+1)*l][k+1][N].
+        std::vector<uint64_t> bsk((size_t)n_lwe * (k + 1) * l * (k + 1) * N, 0);
         std::vector<uint64_t> test_poly(N, 0);
 
         LuxError err = lux_tfhe_bootstrap(gpu, lwe_in.data(), lwe_out.data(),
                                           bsk.data(), test_poly.data(),
-                                          n_lwe, N, k, l, q);
+                                          n_lwe, N, k, l, base_log, q);
         if (err == LUX_OK) {
             CHECK(true, "TFHE bootstrap executed");
         } else if (err == LUX_ERROR_NOT_SUPPORTED) {
@@ -1137,14 +1147,16 @@ void test_tfhe_ops(LuxGPU* gpu) {
         const uint32_t N = 1024;
         const uint32_t k = 1;
         const uint32_t l = 2;
+        const uint32_t base_log = 8;
         const uint64_t q = 0xFFFFFFFF00000001ULL;
 
-        std::vector<uint64_t> acc((k + 1) * N, 0);
-        std::vector<uint64_t> bsk(n_lwe * (k + 1) * l * N * 2, 0);
+        std::vector<uint64_t> acc((size_t)(k + 1) * N, 0);
+        // Canonical TRGSW shape: [n_lwe][(k+1)*l][k+1][N].
+        std::vector<uint64_t> bsk((size_t)n_lwe * (k + 1) * l * (k + 1) * N, 0);
         std::vector<uint64_t> lwe_a(n_lwe, 0);
 
         LuxError err = lux_blind_rotate(gpu, acc.data(), bsk.data(), lwe_a.data(),
-                                        n_lwe, N, k, l, q);
+                                        n_lwe, N, k, l, base_log, q);
         if (err == LUX_OK) {
             CHECK(true, "Blind rotate executed");
         } else if (err == LUX_ERROR_NOT_SUPPORTED) {

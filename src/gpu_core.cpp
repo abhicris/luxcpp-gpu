@@ -5,6 +5,7 @@
 
 #include "gpu_internal.h"
 #include "plugin_loader.hpp"
+#include "cpu_fhe_helpers.hpp"
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -43,6 +44,10 @@ struct LuxTensor {
     LuxBackendBuffer* device_buffer = nullptr;
     const lux_gpu_backend_vtbl* vtbl = nullptr;
     LuxBackendContext* ctx = nullptr;
+    // Back-pointer to parent gpu so we can dec the outstanding-tensor refcount
+    // on destruction. May be null for transient tensors (constructed only to
+    // wrap an op error path); ~LuxTensor handles that.
+    LuxGPU* gpu = nullptr;
 
     // Returns total number of elements, or -1 on overflow
     int64_t size() const {
@@ -76,6 +81,15 @@ struct LuxTensor {
     ~LuxTensor() {
         if (device_buffer && vtbl && vtbl->buffer_free && ctx) {
             vtbl->buffer_free(ctx, device_buffer);
+        }
+        if (gpu) {
+            // Dec under the same lock the constructor incremented under so
+            // set_backend's "outstanding == 0" check sees a consistent value
+            // without atomic memory ordering games.
+            std::lock_guard<std::mutex> lk(gpu->backend_mu);
+            if (gpu->outstanding_tensors > 0) {
+                --gpu->outstanding_tensors;
+            }
         }
     }
 };
@@ -205,6 +219,10 @@ void lux_gpu_destroy(LuxGPU* gpu) {
     delete gpu;
 }
 
+// translate_backend_error is declared in gpu_internal.h (R-7) so zk_ops.cpp
+// and any future file that bridges the vtbl ABI to the public C ABI share
+// the single canonical translation table.
+
 LuxBackend lux_gpu_backend(LuxGPU* gpu) {
     if (!gpu) return LUX_BACKEND_CPU;
     if (gpu->backend_name == "cpu") return LUX_BACKEND_CPU;
@@ -221,20 +239,45 @@ const char* lux_gpu_backend_name(LuxGPU* gpu) {
 LuxError lux_gpu_set_backend(LuxGPU* gpu, LuxBackend backend) {
     if (!gpu) return LUX_ERROR_INVALID_ARGUMENT;
 
-    // Create new context for requested backend
+    // Create new context BEFORE taking backend_mu. Backend creation may dlopen
+    // a plugin and call into driver init which can be slow. Doing it under
+    // the lock would serialize every tensor constructor against a backend
+    // that might fail to load anyway. The created LuxGPU is owned locally
+    // here; the lock guards only the (vtbl, ctx, backend_name, counter) tuple.
     auto* new_gpu = lux_gpu_create_with_backend(backend);
     if (!new_gpu || (new_gpu->backend_name == "cpu" && backend != LUX_BACKEND_CPU && backend != LUX_BACKEND_AUTO)) {
         delete new_gpu;
         return LUX_ERROR_BACKEND_NOT_AVAILABLE;
     }
 
-    // Swap internals
-    std::swap(gpu->vtbl, new_gpu->vtbl);
-    std::swap(gpu->ctx, new_gpu->ctx);
-    std::swap(gpu->backend_name, new_gpu->backend_name);
+    // Atomic check + swap under backend_mu. Tensor constructors block on this
+    // same lock so once we observe outstanding_tensors == 0 no new tensor can
+    // arrive in flight against the old backend.
+    bool swapped = false;
+    {
+        std::lock_guard<std::mutex> lk(gpu->backend_mu);
+        if (gpu->outstanding_tensors == 0) {
+            // Swap internals under the lock. Tensor constructors blocked on
+            // backend_mu will observe the NEW vtbl/ctx once we release.
+            std::swap(gpu->vtbl, new_gpu->vtbl);
+            std::swap(gpu->ctx, new_gpu->ctx);
+            std::swap(gpu->backend_name, new_gpu->backend_name);
+            swapped = true;
+        } else {
+            // Refuse: record the error. backend_mu and gpu->mutex are
+            // independent locks; no path acquires them in opposite order so
+            // taking gpu->mutex under backend_mu is deadlock-free.
+            std::lock_guard<std::mutex> err_lk(gpu->mutex);
+            gpu->last_error = "cannot switch backend while tensors are alive";
+        }
+    }
 
+    // new_gpu owns the unused backend either way (the just-installed-old on
+    // swap, or the rejected-new on refusal). Free it AFTER releasing
+    // backend_mu so we don't hold the hot lock across ~LuxGPU's
+    // destroy_context.
     delete new_gpu;
-    return LUX_OK;
+    return swapped ? LUX_OK : LUX_ERROR_INVALID_ARGUMENT;
 }
 
 LuxError lux_gpu_device_info(LuxGPU* gpu, LuxDeviceInfo* info) {
@@ -242,7 +285,7 @@ LuxError lux_gpu_device_info(LuxGPU* gpu, LuxDeviceInfo* info) {
 
     LuxBackendDeviceInfo binfo = {};
     LuxBackendError err = gpu->vtbl->get_device_info(gpu->ctx, &binfo);
-    if (err != LUX_BACKEND_OK) return static_cast<LuxError>(err);
+    if (err != LUX_BACKEND_OK) return translate_backend_error(err);
 
     info->backend = lux_gpu_backend(gpu);
     info->index = 0;
@@ -260,7 +303,7 @@ LuxError lux_gpu_device_info(LuxGPU* gpu, LuxDeviceInfo* info) {
 
 LuxError lux_gpu_sync(LuxGPU* gpu) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
-    return static_cast<LuxError>(gpu->vtbl->sync(gpu->ctx));
+    return translate_backend_error(gpu->vtbl->sync(gpu->ctx));
 }
 
 const char* lux_gpu_error(LuxGPU* gpu) {
@@ -304,14 +347,10 @@ int lux_device_count(LuxBackend backend) {
     if (backend == LUX_BACKEND_CPU) {
         return 1;  // CPU always has one "device"
     }
-
-    const char* name = nullptr;
-    switch (backend) {
-        case LUX_BACKEND_METAL: name = "metal"; break;
-        case LUX_BACKEND_CUDA: name = "cuda"; break;
-        case LUX_BACKEND_DAWN: name = "webgpu"; break;
-        default: return 0;
-    }
+    // Plugin lookup is keyed by the canonical name string. Reuse lux_backend_name
+    // so the enum→name mapping has one source of truth.
+    const char* name = lux_backend_name(backend);
+    if (!name || backend == LUX_BACKEND_AUTO) return 0;
 
     if (!loader.is_available(name)) {
         if (!loader.load_backend(name)) {
@@ -352,12 +391,9 @@ LuxError lux_device_info(LuxBackend backend, int index, LuxDeviceInfo* info) {
         return LUX_OK;
     }
 
-    const char* name = nullptr;
-    switch (backend) {
-        case LUX_BACKEND_METAL: name = "metal"; break;
-        case LUX_BACKEND_CUDA: name = "cuda"; break;
-        case LUX_BACKEND_DAWN: name = "webgpu"; break;
-        default: return LUX_ERROR_BACKEND_NOT_AVAILABLE;
+    const char* name = lux_backend_name(backend);
+    if (!name || backend == LUX_BACKEND_AUTO) {
+        return LUX_ERROR_BACKEND_NOT_AVAILABLE;
     }
 
     if (!loader.is_available(name)) {
@@ -399,7 +435,7 @@ LuxError lux_device_info(LuxBackend backend, int index, LuxDeviceInfo* info) {
     }
 
     if (err != LUX_BACKEND_OK) {
-        return static_cast<LuxError>(err);
+        return translate_backend_error(err);
     }
 
     info->backend = backend;
@@ -421,13 +457,31 @@ LuxError lux_device_info(LuxBackend backend, int index, LuxDeviceInfo* info) {
 // =============================================================================
 
 LuxTensor* lux_tensor_zeros(LuxGPU* gpu, const int64_t* shape, int ndim, LuxDtype dtype) {
-    if (!gpu || !gpu->vtbl || !shape || ndim <= 0) return nullptr;
+    if (!gpu || !shape || ndim <= 0) return nullptr;
 
     auto t = new LuxTensor();
     t->shape.assign(shape, shape + ndim);
     t->dtype = dtype;
-    t->vtbl = gpu->vtbl;
-    t->ctx = gpu->ctx;
+    t->gpu = gpu;
+    // R-1: capture (vtbl, ctx) AND bump outstanding_tensors under the SAME
+    // lock acquisition. Without this, a concurrent set_backend can swap the
+    // backend out from between the capture and the bump — the new tensor
+    // then dispatches through stale pointers (UAF) while the refcount
+    // protects nothing. Match cached vtbl/ctx with the counter.
+    const lux_gpu_backend_vtbl* vtbl;
+    LuxBackendContext* ctx;
+    {
+        std::lock_guard<std::mutex> lk(gpu->backend_mu);
+        if (!gpu->vtbl) {
+            delete t;
+            return nullptr;
+        }
+        vtbl = gpu->vtbl;
+        ctx  = gpu->ctx;
+        t->vtbl = vtbl;
+        t->ctx  = ctx;
+        ++gpu->outstanding_tensors;
+    }
 
     // Check for size overflow
     int64_t total = t->size();
@@ -445,10 +499,10 @@ LuxTensor* lux_tensor_zeros(LuxGPU* gpu, const int64_t* shape, int ndim, LuxDtyp
     size_t bytes = static_cast<size_t>(total) * elem_size;
     t->host_data.resize(bytes, 0);
 
-    if (gpu->vtbl->buffer_alloc_with_data) {
-        t->device_buffer = gpu->vtbl->buffer_alloc_with_data(gpu->ctx, t->host_data.data(), bytes);
-    } else if (gpu->vtbl->buffer_alloc) {
-        t->device_buffer = gpu->vtbl->buffer_alloc(gpu->ctx, bytes);
+    if (vtbl->buffer_alloc_with_data) {
+        t->device_buffer = vtbl->buffer_alloc_with_data(ctx, t->host_data.data(), bytes);
+    } else if (vtbl->buffer_alloc) {
+        t->device_buffer = vtbl->buffer_alloc(ctx, bytes);
     }
 
     return t;
@@ -459,13 +513,27 @@ LuxTensor* lux_tensor_ones(LuxGPU* gpu, const int64_t* shape, int ndim, LuxDtype
 }
 
 LuxTensor* lux_tensor_full(LuxGPU* gpu, const int64_t* shape, int ndim, LuxDtype dtype, double value) {
-    if (!gpu || !gpu->vtbl || !shape || ndim <= 0) return nullptr;
+    if (!gpu || !shape || ndim <= 0) return nullptr;
 
     auto t = new LuxTensor();
     t->shape.assign(shape, shape + ndim);
     t->dtype = dtype;
-    t->vtbl = gpu->vtbl;
-    t->ctx = gpu->ctx;
+    t->gpu = gpu;
+    // R-1: same single-lock capture+increment pattern as lux_tensor_zeros.
+    const lux_gpu_backend_vtbl* vtbl;
+    LuxBackendContext* ctx;
+    {
+        std::lock_guard<std::mutex> lk(gpu->backend_mu);
+        if (!gpu->vtbl) {
+            delete t;
+            return nullptr;
+        }
+        vtbl = gpu->vtbl;
+        ctx  = gpu->ctx;
+        t->vtbl = vtbl;
+        t->ctx  = ctx;
+        ++gpu->outstanding_tensors;
+    }
 
     // Check for size overflow
     int64_t total = t->size();
@@ -490,21 +558,35 @@ LuxTensor* lux_tensor_full(LuxGPU* gpu, const int64_t* shape, int ndim, LuxDtype
     }
 
     // Copy to device
-    if (gpu->vtbl->buffer_alloc_with_data) {
-        t->device_buffer = gpu->vtbl->buffer_alloc_with_data(gpu->ctx, t->host_data.data(), bytes);
+    if (vtbl->buffer_alloc_with_data) {
+        t->device_buffer = vtbl->buffer_alloc_with_data(ctx, t->host_data.data(), bytes);
     }
 
     return t;
 }
 
 LuxTensor* lux_tensor_from_data(LuxGPU* gpu, const void* data, const int64_t* shape, int ndim, LuxDtype dtype) {
-    if (!gpu || !gpu->vtbl || !data || !shape || ndim <= 0) return nullptr;
+    if (!gpu || !data || !shape || ndim <= 0) return nullptr;
 
     auto t = new LuxTensor();
     t->shape.assign(shape, shape + ndim);
     t->dtype = dtype;
-    t->vtbl = gpu->vtbl;
-    t->ctx = gpu->ctx;
+    t->gpu = gpu;
+    // R-1: same single-lock capture+increment pattern as lux_tensor_zeros.
+    const lux_gpu_backend_vtbl* vtbl;
+    LuxBackendContext* ctx;
+    {
+        std::lock_guard<std::mutex> lk(gpu->backend_mu);
+        if (!gpu->vtbl) {
+            delete t;
+            return nullptr;
+        }
+        vtbl = gpu->vtbl;
+        ctx  = gpu->ctx;
+        t->vtbl = vtbl;
+        t->ctx  = ctx;
+        ++gpu->outstanding_tensors;
+    }
 
     // Check for size overflow
     int64_t total = t->size();
@@ -522,8 +604,8 @@ LuxTensor* lux_tensor_from_data(LuxGPU* gpu, const void* data, const int64_t* sh
     t->host_data.resize(bytes);
     std::memcpy(t->host_data.data(), data, bytes);
 
-    if (gpu->vtbl->buffer_alloc_with_data) {
-        t->device_buffer = gpu->vtbl->buffer_alloc_with_data(gpu->ctx, data, bytes);
+    if (vtbl->buffer_alloc_with_data) {
+        t->device_buffer = vtbl->buffer_alloc_with_data(ctx, data, bytes);
     }
 
     return t;
@@ -539,7 +621,7 @@ int lux_tensor_ndim(LuxTensor* tensor) {
 
 int64_t lux_tensor_shape(LuxTensor* tensor, int dim) {
     return (tensor && dim >= 0 && dim < static_cast<int>(tensor->shape.size()))
-        ? tensor->shape[dim] : 0;
+        ? tensor->shape[static_cast<size_t>(dim)] : 0;
 }
 
 int64_t lux_tensor_size(LuxTensor* tensor) {
@@ -553,7 +635,7 @@ LuxDtype lux_tensor_dtype(LuxTensor* tensor) {
 LuxError lux_tensor_to_host(LuxTensor* tensor, void* data, size_t size) {
     if (!tensor || !data) return LUX_ERROR_INVALID_ARGUMENT;
 
-    size_t bytes = tensor->size() * tensor->element_size();
+    size_t bytes = static_cast<size_t>(tensor->size()) * tensor->element_size();
     if (size < bytes) return LUX_ERROR_INVALID_ARGUMENT;
 
     // If we have device buffer, sync from it
@@ -561,7 +643,7 @@ LuxError lux_tensor_to_host(LuxTensor* tensor, void* data, size_t size) {
         LuxBackendError err = tensor->vtbl->buffer_copy_to_host(
             tensor->ctx, tensor->device_buffer, data, bytes
         );
-        return static_cast<LuxError>(err);
+        return translate_backend_error(err);
     }
 
     // Otherwise copy from host data
@@ -578,7 +660,7 @@ static LuxTensor* binary_op(LuxGPU* gpu, LuxTensor* a, LuxTensor* b,
     if (!out) return nullptr;
 
     if (op && a->device_buffer && b->device_buffer && out->device_buffer) {
-        LuxBackendError err = op(gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, a->size());
+        LuxBackendError err = op(gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, static_cast<size_t>(a->size()));
         if (err != LUX_BACKEND_OK) {
             delete out;
             return nullptr;
@@ -646,7 +728,7 @@ static LuxTensor* unary_op(LuxGPU* gpu, LuxTensor* t,
     if (!out) return nullptr;
 
     if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = op(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        LuxBackendError err = op(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
         if (err != LUX_BACKEND_OK) {
             delete out;
             return nullptr;
@@ -713,7 +795,7 @@ float lux_tensor_reduce_sum(LuxGPU* gpu, LuxTensor* t) {
     if (!out) return 0.0f;
 
     if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_sum_f32(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        gpu->vtbl->op_reduce_sum_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
     }
 
     float result = 0.0f;
@@ -730,7 +812,7 @@ float lux_tensor_reduce_max(LuxGPU* gpu, LuxTensor* t) {
     if (!out) return 0.0f;
 
     if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_max_f32(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        gpu->vtbl->op_reduce_max_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
     }
 
     float result = 0.0f;
@@ -747,7 +829,7 @@ float lux_tensor_reduce_min(LuxGPU* gpu, LuxTensor* t) {
     if (!out) return 0.0f;
 
     if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_min_f32(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        gpu->vtbl->op_reduce_min_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
     }
 
     float result = 0.0f;
@@ -764,7 +846,7 @@ float lux_tensor_reduce_mean(LuxGPU* gpu, LuxTensor* t) {
     if (!out) return 0.0f;
 
     if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_mean_f32(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        gpu->vtbl->op_reduce_mean_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
     }
 
     float result = 0.0f;
@@ -784,7 +866,7 @@ static std::vector<int64_t> compute_reduced_shape(const std::vector<int64_t>& sh
         int ax = axes[i];
         if (ax < 0) ax += static_cast<int>(shape.size());
         if (ax >= 0 && ax < static_cast<int>(shape.size())) {
-            reduce_axis[ax] = true;
+            reduce_axis[static_cast<size_t>(ax)] = true;
         }
     }
 
@@ -829,7 +911,7 @@ static void cpu_reduce_sum_axes(const float* in, float* out, const std::vector<i
         int ax = axes[i];
         if (ax < 0) ax += static_cast<int>(shape.size());
         if (ax >= 0 && ax < static_cast<int>(shape.size())) {
-            reduce_axis[ax] = true;
+            reduce_axis[static_cast<size_t>(ax)] = true;
         }
     }
 
@@ -837,8 +919,8 @@ static void cpu_reduce_sum_axes(const float* in, float* out, const std::vector<i
     std::vector<size_t> strides(shape.size());
     size_t stride = 1;
     for (int i = static_cast<int>(shape.size()) - 1; i >= 0; i--) {
-        strides[i] = stride;
-        stride *= static_cast<size_t>(shape[i]);
+        strides[static_cast<size_t>(i)] = stride;
+        stride *= static_cast<size_t>(shape[static_cast<size_t>(i)]);
     }
 
     // Compute output size
@@ -852,19 +934,18 @@ static void cpu_reduce_sum_axes(const float* in, float* out, const std::vector<i
         // Decompose linear index into multi-index
         size_t tmp = idx;
         size_t out_idx = 0;
-        size_t out_stride = 1;
         for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
-            size_t coord = tmp % static_cast<size_t>(shape[d]);
-            tmp /= static_cast<size_t>(shape[d]);
-            if (!reduce_axis[d]) {
+            size_t coord = tmp % static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            tmp /= static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            if (!reduce_axis[static_cast<size_t>(d)]) {
                 // Find position in output
                 int out_d = 0;
                 for (int k = 0; k < d; k++) {
-                    if (!reduce_axis[k]) out_d++;
+                    if (!reduce_axis[static_cast<size_t>(k)]) out_d++;
                 }
                 // Compute contribution to out_idx
                 size_t os = 1;
-                for (size_t k = out_d + 1; k < out_shape.size(); k++) {
+                for (size_t k = static_cast<size_t>(out_d) + 1; k < out_shape.size(); k++) {
                     os *= static_cast<size_t>(out_shape[k]);
                 }
                 out_idx += coord * os;
@@ -882,15 +963,15 @@ static void cpu_reduce_max_axes(const float* in, float* out, const std::vector<i
         int ax = axes[i];
         if (ax < 0) ax += static_cast<int>(shape.size());
         if (ax >= 0 && ax < static_cast<int>(shape.size())) {
-            reduce_axis[ax] = true;
+            reduce_axis[static_cast<size_t>(ax)] = true;
         }
     }
 
     std::vector<size_t> strides(shape.size());
     size_t stride = 1;
     for (int i = static_cast<int>(shape.size()) - 1; i >= 0; i--) {
-        strides[i] = stride;
-        stride *= static_cast<size_t>(shape[i]);
+        strides[static_cast<size_t>(i)] = stride;
+        stride *= static_cast<size_t>(shape[static_cast<size_t>(i)]);
     }
 
     size_t out_size = 1;
@@ -906,15 +987,15 @@ static void cpu_reduce_max_axes(const float* in, float* out, const std::vector<i
         size_t tmp = idx;
         size_t out_idx = 0;
         for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
-            size_t coord = tmp % static_cast<size_t>(shape[d]);
-            tmp /= static_cast<size_t>(shape[d]);
-            if (!reduce_axis[d]) {
+            size_t coord = tmp % static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            tmp /= static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            if (!reduce_axis[static_cast<size_t>(d)]) {
                 int out_d = 0;
                 for (int k = 0; k < d; k++) {
-                    if (!reduce_axis[k]) out_d++;
+                    if (!reduce_axis[static_cast<size_t>(k)]) out_d++;
                 }
                 size_t os = 1;
-                for (size_t k = out_d + 1; k < out_shape.size(); k++) {
+                for (size_t k = static_cast<size_t>(out_d) + 1; k < out_shape.size(); k++) {
                     os *= static_cast<size_t>(out_shape[k]);
                 }
                 out_idx += coord * os;
@@ -934,15 +1015,15 @@ static void cpu_reduce_min_axes(const float* in, float* out, const std::vector<i
         int ax = axes[i];
         if (ax < 0) ax += static_cast<int>(shape.size());
         if (ax >= 0 && ax < static_cast<int>(shape.size())) {
-            reduce_axis[ax] = true;
+            reduce_axis[static_cast<size_t>(ax)] = true;
         }
     }
 
     std::vector<size_t> strides(shape.size());
     size_t stride = 1;
     for (int i = static_cast<int>(shape.size()) - 1; i >= 0; i--) {
-        strides[i] = stride;
-        stride *= static_cast<size_t>(shape[i]);
+        strides[static_cast<size_t>(i)] = stride;
+        stride *= static_cast<size_t>(shape[static_cast<size_t>(i)]);
     }
 
     size_t out_size = 1;
@@ -957,15 +1038,15 @@ static void cpu_reduce_min_axes(const float* in, float* out, const std::vector<i
         size_t tmp = idx;
         size_t out_idx = 0;
         for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
-            size_t coord = tmp % static_cast<size_t>(shape[d]);
-            tmp /= static_cast<size_t>(shape[d]);
-            if (!reduce_axis[d]) {
+            size_t coord = tmp % static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            tmp /= static_cast<size_t>(shape[static_cast<size_t>(d)]);
+            if (!reduce_axis[static_cast<size_t>(d)]) {
                 int out_d = 0;
                 for (int k = 0; k < d; k++) {
-                    if (!reduce_axis[k]) out_d++;
+                    if (!reduce_axis[static_cast<size_t>(k)]) out_d++;
                 }
                 size_t os = 1;
-                for (size_t k = out_d + 1; k < out_shape.size(); k++) {
+                for (size_t k = static_cast<size_t>(out_d) + 1; k < out_shape.size(); k++) {
                     os *= static_cast<size_t>(out_shape[k]);
                 }
                 out_idx += coord * os;
@@ -1017,10 +1098,10 @@ LuxTensor* lux_tensor_sum(LuxGPU* gpu, LuxTensor* t, const int* axes, int naxes)
     }
 
     // CPU fallback: sync input to host, compute, sync output to device
-    std::vector<float> in_data(t->size());
+    std::vector<float> in_data(static_cast<size_t>(t->size()));
     lux_tensor_to_host(t, in_data.data(), in_data.size() * sizeof(float));
 
-    std::vector<float> out_data(out->size());
+    std::vector<float> out_data(static_cast<size_t>(out->size()));
     cpu_reduce_sum_axes(in_data.data(), out_data.data(), t->shape, axes, naxes, out_shape);
 
     // Copy result to output tensor host_data and device
@@ -1062,12 +1143,12 @@ LuxTensor* lux_tensor_mean(LuxGPU* gpu, LuxTensor* t, const int* axes, int naxes
         int ax = axes[i];
         if (ax < 0) ax += static_cast<int>(t->shape.size());
         if (ax >= 0 && ax < static_cast<int>(t->shape.size())) {
-            reduce_count *= t->shape[ax];
+            reduce_count *= t->shape[static_cast<size_t>(ax)];
         }
     }
 
     // Divide by reduction count (in-place on host data)
-    std::vector<float> data(sum_tensor->size());
+    std::vector<float> data(static_cast<size_t>(sum_tensor->size()));
     lux_tensor_to_host(sum_tensor, data.data(), data.size() * sizeof(float));
 
     float scale = 1.0f / static_cast<float>(reduce_count);
@@ -1102,10 +1183,10 @@ LuxTensor* lux_tensor_max(LuxGPU* gpu, LuxTensor* t, const int* axes, int naxes)
     }
 
     // CPU fallback
-    std::vector<float> in_data(t->size());
+    std::vector<float> in_data(static_cast<size_t>(t->size()));
     lux_tensor_to_host(t, in_data.data(), in_data.size() * sizeof(float));
 
-    std::vector<float> out_data(out->size());
+    std::vector<float> out_data(static_cast<size_t>(out->size()));
     cpu_reduce_max_axes(in_data.data(), out_data.data(), t->shape, axes, naxes, out_shape);
 
     std::memcpy(out->host_data.data(), out_data.data(), out_data.size() * sizeof(float));
@@ -1125,10 +1206,10 @@ LuxTensor* lux_tensor_min(LuxGPU* gpu, LuxTensor* t, const int* axes, int naxes)
     if (!out) return nullptr;
 
     // CPU fallback (no backend op_reduce_min_axis_f32 in vtable)
-    std::vector<float> in_data(t->size());
+    std::vector<float> in_data(static_cast<size_t>(t->size()));
     lux_tensor_to_host(t, in_data.data(), in_data.size() * sizeof(float));
 
-    std::vector<float> out_data(out->size());
+    std::vector<float> out_data(static_cast<size_t>(out->size()));
     cpu_reduce_min_axes(in_data.data(), out_data.data(), t->shape, axes, naxes, out_shape);
 
     std::memcpy(out->host_data.data(), out_data.data(), out_data.size() * sizeof(float));
@@ -1151,7 +1232,7 @@ LuxTensor* lux_tensor_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
     // For now, only support last axis softmax
     (void)axis;
     size_t cols = static_cast<size_t>(t->shape.back());
-    size_t rows = static_cast<size_t>(t->size() / cols);
+    size_t rows = static_cast<size_t>(t->size()) / cols;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
@@ -1173,7 +1254,7 @@ LuxTensor* lux_tensor_log_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
 
     (void)axis;
     size_t cols = static_cast<size_t>(t->shape.back());
-    size_t rows = static_cast<size_t>(t->size() / cols);
+    size_t rows = static_cast<size_t>(t->size()) / cols;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
@@ -1194,7 +1275,7 @@ LuxTensor* lux_tensor_layer_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* gamma, Lu
     if (t->shape.size() < 1) return nullptr;
 
     size_t dim = static_cast<size_t>(t->shape.back());
-    size_t batch_size = static_cast<size_t>(t->size() / dim);
+    size_t batch_size = static_cast<size_t>(t->size()) / dim;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
@@ -1221,7 +1302,7 @@ LuxTensor* lux_tensor_rms_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* weight, flo
     if (t->shape.size() < 1) return nullptr;
 
     size_t dim = static_cast<size_t>(t->shape.back());
-    size_t batch_size = static_cast<size_t>(t->size() / dim);
+    size_t batch_size = static_cast<size_t>(t->size()) / dim;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
@@ -1275,7 +1356,7 @@ LuxTensor* lux_tensor_copy(LuxGPU* gpu, LuxTensor* t) {
     if (!out) return nullptr;
 
     if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_copy_f32(gpu->ctx, t->device_buffer, out->device_buffer, t->size());
+        LuxBackendError err = gpu->vtbl->op_copy_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
         if (err != LUX_BACKEND_OK) {
             delete out;
             return nullptr;
@@ -1322,7 +1403,7 @@ LuxError lux_stream_sync(LuxStream* stream) {
     // For CPU backend, all operations are synchronous - nothing to wait for
     // For GPU backends, this would dispatch to backend sync
     if (stream->gpu && stream->gpu->vtbl && stream->gpu->vtbl->sync) {
-        return static_cast<LuxError>(stream->gpu->vtbl->sync(stream->gpu->ctx));
+        return translate_backend_error(stream->gpu->vtbl->sync(stream->gpu->ctx));
     }
     return LUX_OK;
 }
@@ -1360,13 +1441,13 @@ float lux_event_elapsed(LuxEvent* start, LuxEvent* end) {
 LuxError lux_ntt_forward(LuxGPU* gpu, uint64_t* data, size_t n, uint64_t modulus) {
     if (!gpu || !gpu->vtbl || !data) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_ntt_forward) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_ntt_forward(gpu->ctx, data, n, modulus));
+    return translate_backend_error(gpu->vtbl->op_ntt_forward(gpu->ctx, data, n, modulus));
 }
 
 LuxError lux_ntt_inverse(LuxGPU* gpu, uint64_t* data, size_t n, uint64_t modulus) {
     if (!gpu || !gpu->vtbl || !data) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_ntt_inverse) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_ntt_inverse(gpu->ctx, data, n, modulus));
+    return translate_backend_error(gpu->vtbl->op_ntt_inverse(gpu->ctx, data, n, modulus));
 }
 
 LuxError lux_ntt_batch(LuxGPU* gpu, uint64_t** polys, size_t count, size_t n, uint64_t modulus) {
@@ -1376,7 +1457,7 @@ LuxError lux_ntt_batch(LuxGPU* gpu, uint64_t** polys, size_t count, size_t n, ui
     // Process each polynomial in sequence
     for (size_t i = 0; i < count; i++) {
         LuxBackendError err = gpu->vtbl->op_ntt_forward(gpu->ctx, polys[i], n, modulus);
-        if (err != LUX_BACKEND_OK) return static_cast<LuxError>(err);
+        if (err != LUX_BACKEND_OK) return translate_backend_error(err);
     }
     return LUX_OK;
 }
@@ -1388,7 +1469,7 @@ LuxError lux_ntt_batch(LuxGPU* gpu, uint64_t** polys, size_t count, size_t n, ui
 LuxError lux_poly_mul(LuxGPU* gpu, const uint64_t* a, const uint64_t* b, uint64_t* result, size_t n, uint64_t modulus) {
     if (!gpu || !gpu->vtbl || !a || !b || !result) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_poly_mul) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_poly_mul(gpu->ctx, a, b, result, n, modulus));
+    return translate_backend_error(gpu->vtbl->op_poly_mul(gpu->ctx, a, b, result, n, modulus));
 }
 
 // =============================================================================
@@ -1398,11 +1479,12 @@ LuxError lux_poly_mul(LuxGPU* gpu, const uint64_t* a, const uint64_t* b, uint64_
 LuxError lux_tfhe_bootstrap(LuxGPU* gpu,
                             const uint64_t* lwe_in, uint64_t* lwe_out,
                             const uint64_t* bsk, const uint64_t* test_poly,
-                            uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l, uint64_t q) {
+                            uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l,
+                            uint32_t base_log, uint64_t q) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!lwe_in || !lwe_out || !bsk || !test_poly) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_tfhe_bootstrap) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_tfhe_bootstrap(gpu->ctx, lwe_in, lwe_out, bsk, test_poly, n_lwe, N, k, l, q));
+    return translate_backend_error(gpu->vtbl->op_tfhe_bootstrap(gpu->ctx, lwe_in, lwe_out, bsk, test_poly, n_lwe, N, k, l, base_log, q));
 }
 
 LuxError lux_tfhe_keyswitch(LuxGPU* gpu,
@@ -1412,16 +1494,205 @@ LuxError lux_tfhe_keyswitch(LuxGPU* gpu,
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!lwe_in || !lwe_out || !ksk) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_tfhe_keyswitch) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_tfhe_keyswitch(gpu->ctx, lwe_in, lwe_out, ksk, n_in, n_out, l, base_log, q));
+    return translate_backend_error(gpu->vtbl->op_tfhe_keyswitch(gpu->ctx, lwe_in, lwe_out, ksk, n_in, n_out, l, base_log, q));
 }
 
 LuxError lux_blind_rotate(LuxGPU* gpu,
                           uint64_t* acc, const uint64_t* bsk, const uint64_t* lwe_a,
-                          uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l, uint64_t q) {
+                          uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l,
+                          uint32_t base_log, uint64_t q) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!acc || !bsk || !lwe_a) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_blind_rotate) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_blind_rotate(gpu->ctx, acc, bsk, lwe_a, n_lwe, N, k, l, q));
+    return translate_backend_error(gpu->vtbl->op_blind_rotate(gpu->ctx, acc, bsk, lwe_a, n_lwe, N, k, l, base_log, q));
+}
+
+// =============================================================================
+// FHE Helpers — pure inspectors / validators, no GPU dispatch. Mirror the
+// validation logic in cpu_fhe_helpers.hpp so callers can pre-check inputs.
+// =============================================================================
+
+bool lux_fhe_is_valid_N(uint32_t N) {
+    return N > 0u && N <= (1u << 20) && (N & (N - 1u)) == 0u;
+}
+
+bool lux_fhe_is_valid_gadget(uint32_t l, uint32_t base_log) {
+    // R-3/R-4: tighten individual bounds to STRICT to match the canonical
+    // validators (cpu_fhe_helpers.hpp::validate_pbs_params,
+    // validate_keyswitch_params). They use `>= 64u`; mirror that here so a
+    // probe via the public predicate reaches the same verdict as the engine.
+    if (l == 0u || l >= 64u) return false;
+    if (base_log == 0u || base_log >= 64u) return false;
+    // R-6: STRICT (`>=`) on the product — gadget[l-1] = q >> (l * base_log)
+    // collapses to zero on equality, so the bottom level encodes nothing
+    // and the gadget reconstruction loses precision.
+    if ((uint64_t)l * base_log >= 64u) return false;
+    return true;
+}
+
+bool lux_fhe_is_valid_pbs(uint32_t n_lwe, uint32_t N, uint32_t k,
+                          uint32_t l, uint32_t base_log, uint64_t q) {
+    // Mirror the canonical lux::fhe::validate_pbs_params bounds (red-3 R-6):
+    //   n_lwe ≤ 2^12, k ≤ 2^10, N power-of-two in [2, 2^15], l ≤ 8.
+    if (q == 0) return false;
+    if (k == 0u || k > (1u << 10)) return false;
+    if (n_lwe > (1u << 12)) return false;
+    if (!lux_fhe_is_valid_N(N) || N < 2 || N > (1u << 15)) return false;
+    if (!lux_fhe_is_valid_gadget(l, base_log)) return false;
+    if (l > 8u) return false;
+    return true;
+}
+
+size_t lux_fhe_bsk_words(uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l) {
+    if (k == 0u || l == 0u || !lux_fhe_is_valid_N(N)) return 0u;
+    // n_lwe * (k+1) * l * (k+1) * N
+    const size_t per_bit = (size_t)(k + 1u) * l * (size_t)(k + 1u) * N;
+    if (n_lwe != 0 && per_bit > std::numeric_limits<size_t>::max() / n_lwe) return 0;
+    return (size_t)n_lwe * per_bit;
+}
+
+size_t lux_fhe_ksk_words(uint32_t n_in, uint32_t n_out,
+                          uint32_t l, uint32_t base_log) {
+    if (!lux_fhe_is_valid_gadget(l, base_log)) return 0u;
+    if (n_in == 0u) return 0u;
+    return (size_t)n_in * l * (size_t)(n_out + 1u);
+}
+
+size_t lux_fhe_lwe_out_words(uint32_t N, uint32_t k) {
+    if (k == 0u || !lux_fhe_is_valid_N(N)) return 0u;
+    return (size_t)k * N + 1u;
+}
+
+size_t lux_fhe_acc_words(uint32_t N, uint32_t k) {
+    if (k == 0u || !lux_fhe_is_valid_N(N)) return 0u;
+    return (size_t)(k + 1u) * N;
+}
+
+uint32_t lux_fhe_suggest_base_log(uint32_t l, uint64_t q) {
+    if (l == 0u || q == 0) return 0u;
+    // log2(q) rounded down
+    uint32_t log2q = 0;
+    uint64_t v = q;
+    while (v > 1u) { ++log2q; v >>= 1; }
+    uint32_t bl = log2q / l;
+    if (bl < 1u) bl = 1u;
+    if (bl > 64u) bl = 64u;
+    return bl;
+}
+
+int64_t lux_fhe_signed_decomp_digit(uint64_t value,
+                                     uint32_t level, uint32_t base_log) {
+    // R-6: STRICT bound. (level + 1) * base_log == 64 produces shift == 0
+    // and base == 1ULL << 64 → UB shift-by-bit-count. Match the strict
+    // gadget bound `>= 64u` used in the internal validator
+    // (cpu_fhe_helpers.hpp:263, ::277, ::599) and lux_fhe_is_valid_gadget.
+    if (base_log == 0u || base_log >= 64u) return 0;
+    if (((uint64_t)(level + 1u)) * base_log >= 64u) return 0;
+    const uint64_t base = 1ULL << base_log;
+    const uint64_t half = base >> 1;
+    const uint64_t mask = base - 1ULL;
+    const uint32_t shift = 64u - (level + 1u) * base_log;
+    const uint64_t digit = ((value >> shift) + half) & mask;
+    return (int64_t)digit - (int64_t)half;
+}
+
+bool lux_fhe_signed_decomp_all(uint64_t value, uint32_t l, uint32_t base_log,
+                                int64_t* out) {
+    if (!out) return false;
+    if (!lux_fhe_is_valid_gadget(l, base_log)) return false;
+    lux::fhe::signed_decomp_all(value, l, base_log, out);
+    return true;
+}
+
+uint32_t lux_fhe_compute_a_tilde(uint64_t a, uint32_t N, uint64_t q) {
+    // Strict N validation: power-of-two ≤ 2^20. Without this the final
+    // `% (2u * N)` is a uint32_t modulus that wraps to 0 once N >= 2^31,
+    // turning the modulo into UB (mod-by-0). lux_fhe_is_valid_N rejects
+    // N == 0 and any non-power-of-two too, so this is the only validator
+    // we need at the entry.
+    if (!lux_fhe_is_valid_N(N) || q == 0) return 0u;
+    return (uint32_t)(((__uint128_t)a * 2u * N + (q >> 1)) / q) % (2u * N);
+}
+
+uint64_t lux_fhe_encode_message(uint64_t m, uint64_t modulus, uint64_t q) {
+    if (q == 0u || modulus == 0u) return 0u;
+    const uint64_t Delta = q / modulus;
+    return (uint64_t)(((__uint128_t)Delta * (m % modulus)) % q);
+}
+
+uint64_t lux_fhe_decode_phase(uint64_t phase, uint64_t modulus, uint64_t q) {
+    if (q == 0u || modulus == 0u) return 0u;
+    const uint64_t Delta = q / modulus;
+    if (Delta == 0u) return 0u;
+    // Round to nearest multiple of Δ and reduce mod `modulus`.
+    const __uint128_t snapped = ((__uint128_t)phase + (Delta >> 1)) / Delta;
+    return (uint64_t)(snapped % (__uint128_t)modulus);
+}
+
+bool lux_fhe_test_poly_plateau(uint32_t N, uint64_t Delta, uint64_t* out) {
+    if (!out || !lux_fhe_is_valid_N(N) || N < 4u) return false;
+    const uint32_t lo = N / 4u;
+    const uint32_t hi = (N * 3u) / 4u;
+    for (uint32_t i = 0; i < N; ++i) out[i] = (i >= lo && i < hi) ? Delta : 0ULL;
+    return true;
+}
+
+bool lux_fhe_test_poly_half(uint32_t N, uint64_t Delta, uint64_t* out) {
+    if (!out || !lux_fhe_is_valid_N(N) || N < 2u) return false;
+    const uint32_t half = N >> 1;
+    for (uint32_t i = 0; i < N; ++i) out[i] = (i >= half) ? Delta : 0ULL;
+    return true;
+}
+
+uint64_t lux_fhe_gadget_value(uint32_t level, uint32_t base_log, uint64_t q) {
+    if (base_log == 0u || base_log > 63u) return 0u;
+    const uint64_t shift = (uint64_t)(level + 1u) * base_log;
+    if (shift >= 64u) return 0u;
+    return q >> (uint32_t)shift;
+}
+
+uint64_t lux_fhe_gadget_reconstruct(const int64_t* digits, uint32_t l,
+                                     uint32_t base_log, uint64_t q) {
+    if (!digits || !lux_fhe_is_valid_gadget(l, base_log) || q == 0u) return 0u;
+    uint64_t acc = 0u;
+    for (uint32_t lvl = 0; lvl < l; ++lvl) {
+        const uint64_t gadget = q >> ((lvl + 1u) * base_log);
+        const int64_t d = digits[lvl];
+        const uint64_t sign_mask = (uint64_t)0 - ((uint64_t)d >> 63);
+        const uint64_t abs_d     = ((uint64_t)d + sign_mask) ^ sign_mask;
+        const uint64_t prod      = lux::fhe::mod_mul_q(abs_d % q, gadget, q);
+        const uint64_t prod_neg  = lux::fhe::mod_neg_q(prod, q);
+        const uint64_t signed_prod = (sign_mask & prod_neg) | (~sign_mask & prod);
+        acc = lux::fhe::mod_add_q(acc, signed_prod, q);
+    }
+    return acc;
+}
+
+size_t lux_fhe_decomp_words(uint32_t N, uint32_t k, uint32_t l) {
+    if (k == 0u || l == 0u || !lux_fhe_is_valid_N(N)) return 0u;
+    return (size_t)(k + 1u) * l * N;
+}
+
+bool lux_fhe_is_valid_keyswitch(uint32_t n_in, uint32_t n_out, uint32_t l,
+                                 uint32_t base_log, uint64_t q) {
+    if (q == 0u) return false;
+    if (n_in == 0u || n_in > (1u << 16)) return false;
+    if (n_out == 0u || n_out > (1u << 16)) return false;
+    return lux_fhe_is_valid_gadget(l, base_log);
+}
+
+size_t lux_fhe_keyswitch_in_words(uint32_t n_in) {
+    if (n_in == 0u || n_in > (1u << 16)) return 0u;
+    return (size_t)n_in + 1u;
+}
+
+size_t lux_fhe_keyswitch_out_words(uint32_t n_out) {
+    if (n_out == 0u || n_out > (1u << 16)) return 0u;
+    return (size_t)n_out + 1u;
+}
+
+uint32_t lux_fhe_abi_revision(void) {
+    return (uint32_t)LUX_GPU_BACKEND_ABI_VERSION;
 }
 
 // =============================================================================
@@ -1432,21 +1703,21 @@ LuxError lux_poseidon2_hash(LuxGPU* gpu, const uint64_t* inputs, uint64_t* outpu
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!inputs || !outputs) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_poseidon2_hash) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_poseidon2_hash(gpu->ctx, inputs, outputs, rate, num_hashes));
+    return translate_backend_error(gpu->vtbl->op_poseidon2_hash(gpu->ctx, inputs, outputs, rate, num_hashes));
 }
 
 LuxError lux_blake3_hash(LuxGPU* gpu, const uint8_t* inputs, uint8_t* outputs, const size_t* input_lens, size_t num_hashes) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!inputs || !outputs || !input_lens) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_blake3_hash) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_blake3_hash(gpu->ctx, inputs, outputs, input_lens, num_hashes));
+    return translate_backend_error(gpu->vtbl->op_blake3_hash(gpu->ctx, inputs, outputs, input_lens, num_hashes));
 }
 
 LuxError lux_gpu_keccak256_batch(LuxGPU* gpu, const uint8_t* inputs, uint8_t* outputs, const size_t* input_lens, size_t num_inputs) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!inputs || !outputs || !input_lens) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_keccak256_hash) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_keccak256_hash(gpu->ctx, inputs, outputs, input_lens, num_inputs));
+    return translate_backend_error(gpu->vtbl->op_keccak256_hash(gpu->ctx, inputs, outputs, input_lens, num_inputs));
 }
 
 // =============================================================================
@@ -1458,7 +1729,139 @@ LuxError lux_gpu_ecrecover_batch(LuxGPU* gpu, const LuxEcrecoverInput* signature
     if (!signatures || !addresses) return LUX_ERROR_INVALID_ARGUMENT;
     if (num_signatures == 0) return LUX_OK;
     if (!gpu->vtbl->op_ecrecover_batch) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_ecrecover_batch(gpu->ctx, signatures, addresses, num_signatures));
+    return translate_backend_error(gpu->vtbl->op_ecrecover_batch(gpu->ctx, signatures, addresses, num_signatures));
+}
+
+// =============================================================================
+// Crypto: Post-quantum signatures (FIPS 203/204/205) and threshold signers.
+//
+// Each wrapper follows the ecrecover_batch shape: validate, short-circuit on
+// count==0, dispatch through the backend vtbl. NOT_SUPPORTED bubbles up
+// honestly when the active plugin does not wire the slot.
+// =============================================================================
+
+LuxError lux_gpu_mldsa_verify_batch(LuxGPU* gpu,
+                                    const uint8_t* const* pubkeys,
+                                    const uint8_t* const* messages,
+                                    const uint8_t* const* signatures,
+                                    bool* results,
+                                    size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!pubkeys || !messages || !signatures || !results) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_mldsa_verify_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_mldsa_verify_batch(
+        gpu->ctx, pubkeys, messages, signatures, results, count));
+}
+
+LuxError lux_gpu_mlkem_decapsulate_batch(LuxGPU* gpu,
+                                         const uint8_t* const* secret_keys,
+                                         const uint8_t* const* ciphertexts,
+                                         uint8_t** shared_secrets,
+                                         size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!secret_keys || !ciphertexts || !shared_secrets) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_mlkem_decapsulate_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_mlkem_decapsulate_batch(
+        gpu->ctx, secret_keys, ciphertexts, shared_secrets, count));
+}
+
+LuxError lux_gpu_slhdsa_verify_batch(LuxGPU* gpu,
+                                     const uint8_t* const* pubkeys,
+                                     const uint8_t* const* messages,
+                                     const uint8_t* const* signatures,
+                                     bool* results,
+                                     size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!pubkeys || !messages || !signatures || !results) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_slhdsa_verify_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_slhdsa_verify_batch(
+        gpu->ctx, pubkeys, messages, signatures, results, count));
+}
+
+LuxError lux_gpu_ringtail_partial_sign_batch(LuxGPU* gpu,
+                                             const uint8_t* const* shares,
+                                             const uint8_t* const* messages,
+                                             uint8_t** partial_sigs,
+                                             size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!shares || !messages || !partial_sigs) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_ringtail_partial_sign_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_ringtail_partial_sign_batch(
+        gpu->ctx, shares, messages, partial_sigs, count));
+}
+
+LuxError lux_gpu_ringtail_combine_batch(LuxGPU* gpu,
+                                        const uint8_t* const* partial_sigs,
+                                        const int32_t* lagrange_coeffs,
+                                        uint8_t** combined_sigs,
+                                        size_t threshold,
+                                        size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!partial_sigs || !lagrange_coeffs || !combined_sigs) return LUX_ERROR_INVALID_ARGUMENT;
+    if (threshold == 0 || count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_ringtail_combine_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_ringtail_combine_batch(
+        gpu->ctx, partial_sigs, lagrange_coeffs, combined_sigs, threshold, count));
+}
+
+LuxError lux_gpu_frost_partial_verify_batch(LuxGPU* gpu,
+                                            const uint8_t* const* commitments,
+                                            const uint8_t* const* signatures,
+                                            const uint8_t* const* pubkeys,
+                                            const uint8_t* const* challenges,
+                                            bool* results,
+                                            size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!commitments || !signatures || !pubkeys || !challenges || !results) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_frost_partial_verify_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_frost_partial_verify_batch(
+        gpu->ctx, commitments, signatures, pubkeys, challenges, results, count));
+}
+
+LuxError lux_gpu_cggmp21_partial_sign_batch(LuxGPU* gpu,
+                                            const uint8_t* const* inputs,
+                                            const uint8_t* r_x,
+                                            uint8_t** partial_sigs,
+                                            size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!inputs || !r_x || !partial_sigs) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_cggmp21_partial_sign_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_cggmp21_partial_sign_batch(
+        gpu->ctx, inputs, r_x, partial_sigs, count));
+}
+
+LuxError lux_gpu_ed25519_verify_batch(LuxGPU* gpu,
+                                      const uint8_t* const* pubkeys,
+                                      const uint8_t* const* messages,
+                                      const uint8_t* const* signatures,
+                                      bool* results,
+                                      size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!pubkeys || !messages || !signatures || !results) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_ed25519_verify_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_ed25519_verify_batch(
+        gpu->ctx, pubkeys, messages, signatures, results, count));
+}
+
+LuxError lux_gpu_sr25519_verify_batch(LuxGPU* gpu,
+                                      const uint8_t* const* pubkeys,
+                                      const uint8_t* const* messages,
+                                      const uint8_t* const* signatures,
+                                      bool* results,
+                                      size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!pubkeys || !messages || !signatures || !results) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count == 0) return LUX_OK;
+    if (!gpu->vtbl->op_sr25519_verify_batch) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_sr25519_verify_batch(
+        gpu->ctx, pubkeys, messages, signatures, results, count));
 }
 
 // =============================================================================
@@ -1469,7 +1872,7 @@ LuxError lux_msm(LuxGPU* gpu, const void* scalars, const void* points, void* res
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!scalars || !points || !result) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_msm) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_msm(gpu->ctx, scalars, points, result, count, static_cast<int>(curve)));
+    return translate_backend_error(gpu->vtbl->op_msm(gpu->ctx, scalars, points, result, count, static_cast<int>(curve)));
 }
 
 // =============================================================================
@@ -1480,21 +1883,21 @@ LuxError lux_bls12_381_add(LuxGPU* gpu, const void* a, const void* b, void* out,
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!a || !b || !out) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_bls12_381_add) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_bls12_381_add(gpu->ctx, a, b, out, count, is_g2));
+    return translate_backend_error(gpu->vtbl->op_bls12_381_add(gpu->ctx, a, b, out, count, is_g2));
 }
 
 LuxError lux_bls12_381_mul(LuxGPU* gpu, const void* points, const void* scalars, void* out, size_t count, bool is_g2) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!points || !scalars || !out) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_bls12_381_mul) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_bls12_381_mul(gpu->ctx, points, scalars, out, count, is_g2));
+    return translate_backend_error(gpu->vtbl->op_bls12_381_mul(gpu->ctx, points, scalars, out, count, is_g2));
 }
 
 LuxError lux_bls12_381_pairing(LuxGPU* gpu, const void* g1_points, const void* g2_points, void* out, size_t count) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!g1_points || !g2_points || !out) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_bls12_381_pairing) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_bls12_381_pairing(gpu->ctx, g1_points, g2_points, out, count));
+    return translate_backend_error(gpu->vtbl->op_bls12_381_pairing(gpu->ctx, g1_points, g2_points, out, count));
 }
 
 // =============================================================================
@@ -1505,14 +1908,14 @@ LuxError lux_bn254_add(LuxGPU* gpu, const void* a, const void* b, void* out, siz
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!a || !b || !out) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_bn254_add) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_bn254_add(gpu->ctx, a, b, out, count, is_g2));
+    return translate_backend_error(gpu->vtbl->op_bn254_add(gpu->ctx, a, b, out, count, is_g2));
 }
 
 LuxError lux_bn254_mul(LuxGPU* gpu, const void* points, const void* scalars, void* out, size_t count, bool is_g2) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!points || !scalars || !out) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_bn254_mul) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_bn254_mul(gpu->ctx, points, scalars, out, count, is_g2));
+    return translate_backend_error(gpu->vtbl->op_bn254_mul(gpu->ctx, points, scalars, out, count, is_g2));
 }
 
 // =============================================================================
@@ -1523,21 +1926,21 @@ LuxError lux_kzg_commit(LuxGPU* gpu, const void* coeffs, const void* srs, void* 
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!coeffs || !srs || !commitment) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_kzg_commit) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_kzg_commit(gpu->ctx, coeffs, srs, commitment, degree, static_cast<int>(curve)));
+    return translate_backend_error(gpu->vtbl->op_kzg_commit(gpu->ctx, coeffs, srs, commitment, degree, static_cast<int>(curve)));
 }
 
 LuxError lux_kzg_open(LuxGPU* gpu, const void* coeffs, const void* srs, const void* point, void* proof, size_t degree, LuxCurve curve) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!coeffs || !srs || !point || !proof) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_kzg_open) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_kzg_open(gpu->ctx, coeffs, srs, point, proof, degree, static_cast<int>(curve)));
+    return translate_backend_error(gpu->vtbl->op_kzg_open(gpu->ctx, coeffs, srs, point, proof, degree, static_cast<int>(curve)));
 }
 
 LuxError lux_kzg_verify(LuxGPU* gpu, const void* commitment, const void* proof, const void* point, const void* value, const void* srs_g2, bool* result, LuxCurve curve) {
     if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
     if (!commitment || !proof || !point || !value || !srs_g2 || !result) return LUX_ERROR_INVALID_ARGUMENT;
     if (!gpu->vtbl->op_kzg_verify) return LUX_ERROR_NOT_SUPPORTED;
-    return static_cast<LuxError>(gpu->vtbl->op_kzg_verify(gpu->ctx, commitment, proof, point, value, srs_g2, result, static_cast<int>(curve)));
+    return translate_backend_error(gpu->vtbl->op_kzg_verify(gpu->ctx, commitment, proof, point, value, srs_g2, result, static_cast<int>(curve)));
 }
 
 // =============================================================================
@@ -1597,10 +2000,10 @@ LuxError lux_bls_verify(LuxGPU* gpu,
     // 4. Verify: e(pubkey, H(msg)) == e(G1_generator, sig)
     //
     // The backend's pairing operation handles the pairing math.
-    // Hash-to-curve requires field arithmetic not yet in the vtable.
-    //
-    // For now, we return NOT_SUPPORTED with clear error message.
-    // A full implementation would integrate with a crypto library like blst.
+    // Hash-to-curve (RFC 9380) requires field arithmetic that is intentionally
+    // not part of the GPU vtbl — host code must integrate a CPU-side crypto
+    // library (blst, supranational, etc.) and only call into the GPU for the
+    // pairing step. Surface NOT_SUPPORTED so callers know to do this.
 
     gpu->set_error("BLS verify requires hash-to-curve; integrate blst or similar");
     return LUX_ERROR_NOT_SUPPORTED;
@@ -1683,7 +2086,9 @@ LuxError lux_bls_aggregate(LuxGPU* gpu,
     // The backend add operation works on uncompressed points.
 
     if (compressed) {
-        // Compressed format requires decompression - not yet implemented
+        // Compressed BLS aggregation requires a G2 decompression routine that
+        // is not part of the backend vtbl. Callers must pass uncompressed G2
+        // points; the gateway-side librelic/blst can decompress before calling.
         gpu->set_error("Compressed signature aggregation requires point decompression");
         return LUX_ERROR_NOT_SUPPORTED;
     }
@@ -1705,7 +2110,7 @@ LuxError lux_bls_aggregate(LuxGPU* gpu,
         );
         if (err != LUX_BACKEND_OK) {
             gpu->set_error("G2 point addition failed during aggregation");
-            return static_cast<LuxError>(err);
+            return translate_backend_error(err);
         }
         acc = std::move(result);
     }

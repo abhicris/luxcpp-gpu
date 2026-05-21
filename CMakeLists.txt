@@ -80,6 +80,66 @@ option(LUX_GPU_CPU_USE_OPENMP "Use OpenMP for CPU backend parallelization" ON)
 option(LUX_GPU_METAL_BACKEND "Build Metal backend plugin (macOS only)" ON)
 option(LUX_GPU_CUDA_BACKEND "Build CUDA backend plugin" OFF)
 option(LUX_GPU_DAWN_BACKEND "Build Dawn/WebGPU backend plugin" OFF)
+option(LUX_GPU_LINK_CRYPTO "Link luxcpp/crypto static libs for PQ/Schnorr batch ops" ON)
+option(LUX_GPU_LINK_BLST   "Link blst for the canonical BLS12-381 pairing surface" ON)
+
+# Auto-detect crypto build dir (sibling layout: ../crypto/build). Caller can
+# override with -DLUX_CRYPTO_BUILD_DIR=/path/to/crypto/build.
+if(LUX_GPU_LINK_CRYPTO)
+    if(NOT DEFINED LUX_CRYPTO_BUILD_DIR)
+        set(LUX_CRYPTO_BUILD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/build)
+    endif()
+    set(_lux_crypto_algos ed25519 sr25519 mldsa mlkem slhdsa blake3)
+    set(LUX_CRYPTO_LIBS)
+    set(_lux_crypto_missing FALSE)
+    foreach(algo ${_lux_crypto_algos})
+        # Each algorithm exposes two static libs:
+        #   lib<algo>.a       — c-abi wrapper (extern "C" symbols)
+        #   lib<algo>_cpu.a   — CPU implementation backing the c-abi
+        # Both required because the c-abi forwards to lux::crypto::<algo>::...
+        set(_lib_cabi ${LUX_CRYPTO_BUILD_DIR}/${algo}/lib${algo}.a)
+        set(_lib_cpu  ${LUX_CRYPTO_BUILD_DIR}/${algo}/lib${algo}_cpu.a)
+        foreach(_lib ${_lib_cabi} ${_lib_cpu})
+            if(EXISTS ${_lib})
+                list(APPEND LUX_CRYPTO_LIBS ${_lib})
+            else()
+                message(WARNING "LUX_GPU_LINK_CRYPTO: missing ${_lib}")
+                set(_lux_crypto_missing TRUE)
+            endif()
+        endforeach()
+    endforeach()
+    # Also link the sr25519-crust transitive dep (Rust static lib).
+    set(_sr_crust ${LUX_CRYPTO_BUILD_DIR}/_deps/sr25519_crust-build/libsr25519-crust.a)
+    if(EXISTS ${_sr_crust})
+        list(APPEND LUX_CRYPTO_LIBS ${_sr_crust})
+    endif()
+    if(_lux_crypto_missing)
+        set(LUX_GPU_LINK_CRYPTO OFF)
+        message(STATUS "LUX_GPU_LINK_CRYPTO: disabled (some libs missing — run ${LUX_CRYPTO_BUILD_DIR} configure first)")
+    else()
+        message(STATUS "LUX_GPU_LINK_CRYPTO: enabled (${LUX_CRYPTO_BUILD_DIR})")
+    endif()
+endif()
+
+# blst — canonical BLS12-381 pairing implementation. Sourced from the
+# crypto/build/blst-oracle/ External-Project mirror that already underwrites
+# every Lux consensus surface using BLS. Pulled into the GPU stack so the
+# pairing op surface (op_bls12_381_pairing, op_kzg_open, op_kzg_verify, G2
+# add/mul) has one canonical algorithm + answer across CPU / Metal / CUDA.
+if(LUX_GPU_LINK_BLST)
+    if(NOT DEFINED LUX_BLST_LIB)
+        set(LUX_BLST_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/build/blst-oracle/src/blst_oracle/libblst.a)
+    endif()
+    if(NOT DEFINED LUX_BLST_INCLUDE_DIR)
+        set(LUX_BLST_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/build/blst-oracle/src/blst_oracle/bindings)
+    endif()
+    if(EXISTS ${LUX_BLST_LIB} AND EXISTS ${LUX_BLST_INCLUDE_DIR}/blst.h)
+        message(STATUS "LUX_GPU_LINK_BLST: enabled (lib=${LUX_BLST_LIB})")
+    else()
+        set(LUX_GPU_LINK_BLST OFF)
+        message(STATUS "LUX_GPU_LINK_BLST: disabled (libblst.a or blst.h not found — pairing ops will return NOT_SUPPORTED)")
+    endif()
+endif()
 
 # =============================================================================
 # Core Library (Static + Shared)
@@ -97,6 +157,29 @@ if(LUX_GPU_CPU_BACKEND)
     list(APPEND CORE_SOURCES src/cpu_backend.cpp)
 endif()
 
+# Canonical BLS12-381 pairing surface — single static library that every
+# backend (CPU built-in here, Metal/CUDA plugins) links against. Pulling
+# the cpp directly into multiple targets would duplicate-symbol; the
+# library indirection enforces one and only one definition.
+if(LUX_GPU_LINK_BLST)
+    add_library(luxgpu_bls12_381_host STATIC src/bls12_381_host.cpp)
+    target_include_directories(luxgpu_bls12_381_host
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${LUX_BLST_INCLUDE_DIR}
+    )
+    target_compile_definitions(luxgpu_bls12_381_host PUBLIC LUX_GPU_LINK_BLST=1)
+    # blst lives in libblst.a; consumers transitively pull it through.
+    target_link_libraries(luxgpu_bls12_381_host PUBLIC ${LUX_BLST_LIB})
+    set_target_properties(luxgpu_bls12_381_host PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        OUTPUT_NAME "luxgpu_bls12_381_host"
+    )
+endif()
+
 # Static library (for embedding in Go/Rust)
 add_library(luxgpu_core_static STATIC ${CORE_SOURCES})
 
@@ -108,12 +191,18 @@ target_include_directories(luxgpu_core_static PUBLIC
 target_compile_definitions(luxgpu_core_static PRIVATE
     LUX_GPU_BUILDING_CORE
     $<$<BOOL:${LUX_GPU_CPU_BACKEND}>:LUX_GPU_CPU_BACKEND>
+    LUX_GPU_LINK_CRYPTO=$<BOOL:${LUX_GPU_LINK_CRYPTO}>
+    LUX_GPU_LINK_BLST=$<BOOL:${LUX_GPU_LINK_BLST}>
 )
 
 set_target_properties(luxgpu_core_static PROPERTIES
     OUTPUT_NAME "luxgpu"
     POSITION_INDEPENDENT_CODE ON
 )
+
+if(LUX_GPU_LINK_BLST)
+    target_include_directories(luxgpu_core_static PRIVATE ${LUX_BLST_INCLUDE_DIR})
+endif()
 
 # Shared library (for dynamic linking)
 add_library(luxgpu_core SHARED ${CORE_SOURCES})
@@ -126,12 +215,31 @@ target_include_directories(luxgpu_core PUBLIC
 target_compile_definitions(luxgpu_core PRIVATE
     LUX_GPU_BUILDING_CORE
     $<$<BOOL:${LUX_GPU_CPU_BACKEND}>:LUX_GPU_CPU_BACKEND>
+    LUX_GPU_LINK_CRYPTO=$<BOOL:${LUX_GPU_LINK_CRYPTO}>
+    LUX_GPU_LINK_BLST=$<BOOL:${LUX_GPU_LINK_BLST}>
 )
+
+if(LUX_GPU_LINK_BLST)
+    target_include_directories(luxgpu_core PRIVATE ${LUX_BLST_INCLUDE_DIR})
+endif()
 
 # Link dl for plugin loading (Unix)
 if(NOT WIN32)
     target_link_libraries(luxgpu_core PRIVATE dl)
     target_link_libraries(luxgpu_core_static INTERFACE dl)
+endif()
+
+# Link luxcpp/crypto static libs for PQ/Schnorr batch ops (CPU backend).
+if(LUX_GPU_LINK_CRYPTO AND LUX_CRYPTO_LIBS)
+    target_link_libraries(luxgpu_core PRIVATE ${LUX_CRYPTO_LIBS})
+    target_link_libraries(luxgpu_core_static INTERFACE ${LUX_CRYPTO_LIBS})
+endif()
+
+# Link the canonical BLS12-381 pairing static lib (which transitively pulls
+# libblst.a). Every backend reaches the same TU via this single entry.
+if(LUX_GPU_LINK_BLST)
+    target_link_libraries(luxgpu_core PRIVATE luxgpu_bls12_381_host)
+    target_link_libraries(luxgpu_core_static PUBLIC luxgpu_bls12_381_host)
 endif()
 
 # OpenMP for CPU backend (optional)
@@ -151,147 +259,46 @@ set_target_properties(luxgpu_core PROPERTIES
 )
 
 # =============================================================================
-# Metal Backend Plugin (macOS only)
+# Backend plugins live in sibling repos and are built independently:
+#   - luxcpp/metal  → libluxgpu_backend_metal.dylib  (macOS arm64)
+#   - luxcpp/cuda   → libluxgpu_backend_cuda.so      (Linux/Windows)
+#   - luxcpp/webgpu → libluxgpu_backend_webgpu.so    (cross-platform)
+#
+# Add the plugin directories as subprojects if present so they pick up the
+# canonical headers from this tree.
 # =============================================================================
 
-if(LUX_GPU_METAL_BACKEND AND APPLE)
-    # Verify Metal.framework is available
-    find_library(METAL_FRAMEWORK Metal)
-    find_library(FOUNDATION_FRAMEWORK Foundation)
-
-    if(METAL_FRAMEWORK AND FOUNDATION_FRAMEWORK)
-        enable_language(OBJCXX)
-
-        add_library(luxgpu_backend_metal SHARED src/metal_backend.mm)
-
-        target_include_directories(luxgpu_backend_metal PRIVATE
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        )
-
-        target_link_libraries(luxgpu_backend_metal PRIVATE
-            ${METAL_FRAMEWORK}
-            ${FOUNDATION_FRAMEWORK}
-        )
-
-        set_target_properties(luxgpu_backend_metal PROPERTIES
-            OUTPUT_NAME "luxgpu_backend_metal"
-            CXX_STANDARD 17
-            OBJCXX_STANDARD 17
-        )
-
-        # Suppress -Wconversion warnings from ObjC bridge casts
-        target_compile_options(luxgpu_backend_metal PRIVATE -Wno-sign-conversion)
-
-        # Copy kernel sources next to the built library for runtime loading
-        add_custom_command(TARGET luxgpu_backend_metal POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_CURRENT_SOURCE_DIR}/kernels/keccak256.metal
-                $<TARGET_FILE_DIR:luxgpu_backend_metal>/keccak256.metal
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${CMAKE_CURRENT_SOURCE_DIR}/kernels/secp256k1_recover.metal
-                $<TARGET_FILE_DIR:luxgpu_backend_metal>/secp256k1_recover.metal
-        )
-
-        install(TARGETS luxgpu_backend_metal
-            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-        )
-
-        set(HAS_METAL_BACKEND TRUE)
-        message(STATUS "Metal backend: ENABLED")
-    else()
-        set(HAS_METAL_BACKEND FALSE)
-        message(STATUS "Metal backend: DISABLED (Metal.framework not found)")
-    endif()
+if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../metal/CMakeLists.txt)
+    set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../metal ${CMAKE_BINARY_DIR}/metal_backend)
+    set(HAS_METAL_BACKEND TRUE)
+    message(STATUS "Metal backend: ENABLED (built from ../metal)")
+    message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/metal_backend/libluxgpu_backend_metal.dylib")
+    message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/metal_backend")
+    message(STATUS "          LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders")
 else()
     set(HAS_METAL_BACKEND FALSE)
-    if(APPLE)
-        message(STATUS "Metal backend: DISABLED (LUX_GPU_METAL_BACKEND=OFF)")
-    else()
-        message(STATUS "Metal backend: DISABLED (not macOS)")
-    endif()
 endif()
 
-# =============================================================================
-# CUDA Backend Plugin (guarded by LUX_GPU_CUDA_BACKEND)
-# =============================================================================
+set(HAS_CUDA_BACKEND FALSE)
 
-if(LUX_GPU_CUDA_BACKEND)
-    find_package(CUDAToolkit QUIET)
-
-    add_library(luxgpu_backend_cuda SHARED src/cuda_backend.cpp)
-
-    target_include_directories(luxgpu_backend_cuda PRIVATE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    )
-
-    if(CUDAToolkit_FOUND)
-        target_compile_definitions(luxgpu_backend_cuda PRIVATE LUX_GPU_CUDA)
-        target_link_libraries(luxgpu_backend_cuda PRIVATE CUDA::cudart)
-        set(HAS_CUDA_BACKEND TRUE)
-        message(STATUS "CUDA backend: ENABLED (CUDA ${CUDAToolkit_VERSION})")
-    else()
-        set(HAS_CUDA_BACKEND TRUE)
-        message(STATUS "CUDA backend: ENABLED (stub mode, no CUDA toolkit)")
-    endif()
-
-    set_target_properties(luxgpu_backend_cuda PROPERTIES
-        OUTPUT_NAME "luxgpu_backend_cuda"
-        CXX_STANDARD 17
-    )
-
-    install(TARGETS luxgpu_backend_cuda
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
-else()
-    set(HAS_CUDA_BACKEND FALSE)
-    message(STATUS "CUDA backend: DISABLED (LUX_GPU_CUDA_BACKEND=OFF)")
-endif()
-
-# =============================================================================
-# Dawn/WebGPU Backend Plugin (guarded by LUX_GPU_DAWN_BACKEND)
-# =============================================================================
-
-if(LUX_GPU_DAWN_BACKEND)
-    add_library(luxgpu_backend_webgpu SHARED src/dawn_backend.cpp)
-
-    target_include_directories(luxgpu_backend_webgpu PRIVATE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    )
-
-    # Check for Dawn or wgpu-native
-    find_package(Dawn QUIET)
-    if(Dawn_FOUND)
-        target_compile_definitions(luxgpu_backend_webgpu PRIVATE LUX_GPU_DAWN USE_DAWN_API)
-        target_link_libraries(luxgpu_backend_webgpu PRIVATE dawn::webgpu)
-        message(STATUS "Dawn backend: ENABLED (Dawn)")
-    else()
-        # Build without WebGPU runtime — keccak256 falls back to CPU
-        message(STATUS "Dawn backend: ENABLED (stub mode, no Dawn/wgpu)")
-    endif()
-
-    set_target_properties(luxgpu_backend_webgpu PROPERTIES
-        OUTPUT_NAME "luxgpu_backend_webgpu"
-        CXX_STANDARD 17
-    )
-
-    # Copy WGSL kernels
-    add_custom_command(TARGET luxgpu_backend_webgpu POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/kernels/keccak256.wgsl
-            $<TARGET_FILE_DIR:luxgpu_backend_webgpu>/keccak256.wgsl
-    )
-
-    install(TARGETS luxgpu_backend_webgpu
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
-
+# WebGPU/Dawn backend plugin. The sibling repo (../webgpu) carries the canonical
+# WGSL kernel set + plugin sources; wiring it as a subproject (rather than
+# expecting a pre-installed dylib) keeps consumers from juggling two trees.
+# Gating: caller opts in via -DLUX_GPU_DAWN_BACKEND=ON. The webgpu CMakeLists
+# carries its own Dawn/wgpu-native detect and fails loudly if neither is
+# present, so leaving the option off by default avoids breaking minimal builds
+# while keeping the wire in place for the WITH_WEBGPU=ON fhe path.
+if(LUX_GPU_DAWN_BACKEND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/CMakeLists.txt)
+    set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
     set(HAS_DAWN_BACKEND TRUE)
+    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ../webgpu)")
+    message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/webgpu_backend/libluxgpu_backend_webgpu${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/webgpu_backend")
+    message(STATUS "          LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl")
 else()
     set(HAS_DAWN_BACKEND FALSE)
-    message(STATUS "Dawn backend: DISABLED (LUX_GPU_DAWN_BACKEND=OFF)")
 endif()
 
 # =============================================================================
@@ -323,20 +330,179 @@ if(LUX_GPU_BUILD_TESTS)
     target_link_libraries(test_edge_cases PRIVATE luxgpu_core)
     add_test(NAME test_edge_cases COMMAND test_edge_cases)
 
+    # Coverage gap tests — drives the wrapper error paths and helper functions
+    # that the existing suites don't reach. Links against the static lib so it
+    # can see the internal plugin_loader.hpp + gpu_internal.h types it pokes.
+    add_executable(test_coverage_gaps test/test_coverage_gaps.cpp)
+    target_link_libraries(test_coverage_gaps PRIVATE luxgpu_core_static)
+    target_include_directories(test_coverage_gaps PRIVATE include src)
+    add_test(NAME test_coverage_gaps COMMAND test_coverage_gaps)
+
     # Backend integration test
     add_executable(test_backends test/test_backends.cpp)
     target_link_libraries(test_backends PRIVATE luxgpu_core)
     add_test(NAME test_backends COMMAND test_backends)
+
+    # --- Adversarial plugin loader tests ---
+    # Three malicious shared libraries plus the test harness that drives the
+    # private plugin loader through every documented attack class. The libs
+    # MUST be plain SHARED targets (not luxgpu_backend_*) so they're not
+    # mistaken for a real backend; each carries a unique backend_name.
+    set(LUX_TEST_BAD_PLUGIN_DIR ${CMAKE_CURRENT_BINARY_DIR}/test_plugins)
+    file(MAKE_DIRECTORY ${LUX_TEST_BAD_PLUGIN_DIR})
+    foreach(name bad_abi bad_vtbl_size null_slot init_returns_false no_init_symbol)
+        add_library(lux_test_${name} SHARED test/plugins/${name}.cpp)
+        target_include_directories(lux_test_${name} PRIVATE include)
+        set_target_properties(lux_test_${name} PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY ${LUX_TEST_BAD_PLUGIN_DIR}
+            PREFIX "lib"
+            OUTPUT_NAME "lux_test_${name}"
+        )
+    endforeach()
+
+    add_executable(test_plugin_loader test/test_plugin_loader.cpp)
+    target_link_libraries(test_plugin_loader PRIVATE luxgpu_core_static)
+    target_include_directories(test_plugin_loader PRIVATE include src)
+    add_dependencies(test_plugin_loader
+        lux_test_bad_abi lux_test_bad_vtbl_size lux_test_null_slot
+    )
+    # test_coverage_gaps also loads bad plugins via load_backend_from_path
+    add_dependencies(test_coverage_gaps
+        lux_test_bad_abi lux_test_bad_vtbl_size lux_test_null_slot
+        lux_test_init_returns_false lux_test_no_init_symbol
+    )
+    add_test(NAME test_plugin_loader
+             COMMAND test_plugin_loader ${LUX_TEST_BAD_PLUGIN_DIR})
+    set_tests_properties(test_plugin_loader PROPERTIES
+        ENVIRONMENT "LUX_TEST_BAD_PLUGIN_DIR=${LUX_TEST_BAD_PLUGIN_DIR}"
+    )
 
     # Link Metal backend into test if available
     if(HAS_METAL_BACKEND)
         add_dependencies(test_backends luxgpu_backend_metal)
     endif()
 
-    # Set library path for tests to find plugins
+    # Backend parity test — same op, both backends, asserts equality.
+    if(HAS_METAL_BACKEND)
+        add_executable(test_backend_parity test/test_backend_parity.cpp)
+        target_link_libraries(test_backend_parity PRIVATE
+            luxgpu_core_static
+            luxgpu_metal_static
+        )
+        target_include_directories(test_backend_parity PRIVATE include src)
+        # BLS12-381 KAT block links blst as an INDEPENDENT oracle (not via the
+        # plugin path). Without this the bls_*_kat assertions skip cleanly.
+        if(LUX_GPU_LINK_BLST)
+            target_include_directories(test_backend_parity PRIVATE ${LUX_BLST_INCLUDE_DIR})
+            target_link_libraries(test_backend_parity PRIVATE ${LUX_BLST_LIB})
+            target_compile_definitions(test_backend_parity PRIVATE LUX_GPU_LINK_BLST=1)
+        endif()
+        # H-5 from red-replug: define LUXGPU_WEBGPU_ENABLED so the WGSL parity
+        # block in test_backend_parity.cpp compiles. Without this the
+        # wgsl_* assertions are dead code and we have no CI signal that the
+        # WebGPU plugin actually delegates to the canonical helper.
+        if(LUX_GPU_DAWN_BACKEND)
+            target_compile_definitions(test_backend_parity PRIVATE LUXGPU_WEBGPU_ENABLED=1)
+            target_link_libraries(test_backend_parity PRIVATE luxgpu_webgpu_static)
+        endif()
+        add_test(NAME test_backend_parity COMMAND test_backend_parity)
+        set_tests_properties(test_backend_parity PROPERTIES
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl"
+        )
+
+        # MSM cross-backend determinism — focused parity test for the post-MSM
+        # normalize pass that canonicalizes Jacobian projective bytes. Without
+        # this normalize step two backends that compute the same MSM via
+        # different addition orders return algebraically-equal but byte-
+        # different points, which breaks chain consensus on hybrid validator
+        # pools. Asserts CPU vs Metal bit-exact for BN254 and GPU determinism
+        # for BLS12-381 (no CPU BLS impl to compare against).
+        add_executable(test_msm_parity test/test_msm_parity.cpp)
+        target_link_libraries(test_msm_parity PRIVATE
+            luxgpu_core_static
+            luxgpu_metal_static
+        )
+        target_include_directories(test_msm_parity PRIVATE include src)
+        add_test(NAME test_msm_parity COMMAND test_msm_parity)
+        set_tests_properties(test_msm_parity PROPERTIES
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders"
+        )
+    endif()
+
+    # Round-trip correctness tests — sign/verify, encap/decap, NTT forward/
+    # inverse, algebraic identities. Companion to the Go cgo agent which
+    # roundtrips through the Go binding; this binary exercises the C++
+    # surface directly (vtbl ops + c-abi reference signers).
+    #
+    # Needs direct linkage against secp256k1 and keccak c-abi libs (which are
+    # NOT in the default LUX_CRYPTO_LIBS list because the GPU backend's CPU
+    # path doesn't depend on them — they are referenced by the test only).
+    set(LUX_ROUND_TRIP_EXTRA_LIBS)
+    if(LUX_GPU_LINK_CRYPTO AND LUX_CRYPTO_LIBS)
+        foreach(_extra secp256k1 keccak)
+            set(_extra_cabi ${LUX_CRYPTO_BUILD_DIR}/${_extra}/lib${_extra}.a)
+            set(_extra_cpu  ${LUX_CRYPTO_BUILD_DIR}/${_extra}/lib${_extra}_cpu.a)
+            if(EXISTS ${_extra_cabi} AND EXISTS ${_extra_cpu})
+                list(APPEND LUX_ROUND_TRIP_EXTRA_LIBS ${_extra_cabi} ${_extra_cpu})
+            endif()
+        endforeach()
+    endif()
+    if(HAS_METAL_BACKEND)
+        add_executable(test_round_trips test/test_round_trips.cpp)
+        target_link_libraries(test_round_trips PRIVATE
+            luxgpu_core_static
+            luxgpu_metal_static
+            ${LUX_ROUND_TRIP_EXTRA_LIBS}
+        )
+        target_include_directories(test_round_trips PRIVATE include src)
+        add_test(NAME test_round_trips COMMAND test_round_trips)
+        set_tests_properties(test_round_trips PROPERTIES
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders"
+        )
+    else()
+        # CPU-only build: still run round-trips against the CPU backend.
+        add_executable(test_round_trips test/test_round_trips.cpp)
+        target_link_libraries(test_round_trips PRIVATE
+            luxgpu_core_static
+            ${LUX_ROUND_TRIP_EXTRA_LIBS}
+        )
+        target_include_directories(test_round_trips PRIVATE include src)
+        add_test(NAME test_round_trips COMMAND test_round_trips)
+    endif()
+
+    # Threshold-signature batch round-trip — exercises the four threshold
+    # partial-* vtbl slots end-to-end through the CPU backend. The test
+    # builds real ringtail-shaped, FROST-shaped, and CGGMP21-shaped inputs
+    # and asserts the algebraic identities of each scheme. Needs
+    # secp256k1_verify from the crypto c-abi.
+    add_executable(test_threshold_roundtrip test/test_threshold_roundtrip.cpp)
+    target_link_libraries(test_threshold_roundtrip PRIVATE
+        luxgpu_core_static
+        ${LUX_ROUND_TRIP_EXTRA_LIBS}
+    )
+    target_include_directories(test_threshold_roundtrip PRIVATE include src)
+    add_test(NAME test_threshold_roundtrip COMMAND test_threshold_roundtrip)
+
+    # Set library path for tests to find plugins. Tests need:
+    #   - LUX_GPU_BACKEND_PATH so gpu_core dlopens the Metal/CUDA/WGPU plugin
+    #   - LUX_METAL_KERNEL_PATH so the plugin can resolve .metal shaders
+    #   - LUX_WGSL_KERNEL_PATH so the plugin can resolve .wgsl shaders
+    # (Shaders are NOT embedded into the plugin .dylib — they are loaded
+    # from disk at runtime. Without the kernel paths, get_shader_pipeline
+    # fails and crypto ops return NOT_SUPPORTED — tests asserting non-zero
+    # output then fail.)
+    set(_test_env "LUX_GPU_BACKEND_PATH=${CMAKE_CURRENT_BINARY_DIR}")
+    if(HAS_METAL_BACKEND)
+        list(APPEND _test_env "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders")
+    endif()
+    # WGSL kernel sources live at webgpu/kernels/wgsl. The path is set
+    # unconditionally so a WebGPU plugin loaded via the dispatcher can find
+    # them. With no WebGPU plugin built, the env var is harmless.
+    list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl")
     set_tests_properties(test_gpu_core test_kernel_loader test_zk_ops
-                        test_coverage_complete test_edge_cases test_backends PROPERTIES
-        ENVIRONMENT "LUX_GPU_BACKEND_PATH=${CMAKE_CURRENT_BINARY_DIR}"
+                        test_coverage_complete test_edge_cases test_backends
+                        test_coverage_gaps PROPERTIES
+        ENVIRONMENT "${_test_env}"
     )
 endif()
 
@@ -371,7 +537,12 @@ configure_file(
 # Install
 # =============================================================================
 
-install(TARGETS luxgpu_core luxgpu_core_static
+set(_lux_install_targets luxgpu_core luxgpu_core_static)
+if(TARGET luxgpu_bls12_381_host)
+    list(APPEND _lux_install_targets luxgpu_bls12_381_host)
+endif()
+
+install(TARGETS ${_lux_install_targets}
     EXPORT luxgpu-targets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -443,8 +614,3 @@ message(STATUS "  Benchmarks: ${LUX_GPU_BUILD_BENCHMARKS}")
 message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 message(STATUS "")
 
-# CPU-mode CUDA kernel tests (no nvcc required, compiles .cu as C++)
-add_executable(test_cuda_cpu test/test_cuda_cpu.cpp)
-target_include_directories(test_cuda_cpu PRIVATE kernels)
-target_compile_features(test_cuda_cpu PRIVATE cxx_std_17)
-add_test(NAME cuda_cpu_mode COMMAND test_cuda_cpu)

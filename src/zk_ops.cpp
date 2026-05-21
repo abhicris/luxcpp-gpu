@@ -61,7 +61,10 @@ LuxError lux_gpu_poseidon2(LuxGPU* gpu, LuxFr256* out, const LuxFr256* left, con
 
     LuxBackendError err = gpu->vtbl->op_poseidon2_hash(gpu->ctx, inputs.data(), outputs.data(), 2, n);
     if (err != LUX_BACKEND_OK) {
-        return static_cast<LuxError>(err);
+        // R-7: was static_cast<LuxError>(err) — silent enum mismap because
+        // LUX_BACKEND_ERROR_NOT_SUPPORTED (3) collided with
+        // LUX_ERROR_BACKEND_NOT_AVAILABLE (3) on the public side.
+        return translate_backend_error(err);
     }
 
     // Copy outputs to LuxFr256 array

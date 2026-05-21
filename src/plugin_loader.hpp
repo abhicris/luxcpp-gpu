@@ -7,11 +7,13 @@
 #define LUX_GPU_PLUGIN_LOADER_HPP
 
 #include "lux/gpu/backend_plugin.h"
+#include "lux/gpu/internal/privilege.h"
 #include <string>
 #include <vector>
 #include <memory>
 #include <unordered_map>
 #include <mutex>
+#include <cstdio>
 
 namespace lux::gpu {
 
@@ -34,6 +36,17 @@ namespace lux::gpu {
 #endif
 
 // =============================================================================
+// Privilege gate lives in lux/gpu/internal/privilege.h. We expose the legacy
+// process_is_privileged() name as a thin alias so existing call sites compile
+// unchanged. New code should use lux::gpu::internal::env_is_untrusted() which
+// also folds in the LUX_GPU_TRUST_ENV=0 kill switch.
+// =============================================================================
+
+inline bool process_is_privileged() {
+    return lux::gpu::internal::process_is_privileged();
+}
+
+// =============================================================================
 // Loaded Backend
 // =============================================================================
 
@@ -44,14 +57,23 @@ struct LoadedBackend {
     lux_gpu_backend_desc desc = {};
     bool available = false;
 
-    ~LoadedBackend() {
+    // Close the underlying dylib once and exactly once. Idempotent: safe to
+    // call from an error path AND from the destructor. The destructor only
+    // re-closes if close_handle() wasn't already invoked, eliminating the
+    // double-dlclose UB that POSIX leaves implementation-defined.
+    void close_handle() noexcept {
         if (handle) {
 #ifdef _WIN32
             FreeLibrary(handle);
 #else
             dlclose(handle);
 #endif
+            handle = nullptr;
         }
+    }
+
+    ~LoadedBackend() {
+        close_handle();
     }
 };
 
@@ -123,7 +145,14 @@ inline void PluginLoader::init_from_environment() {
     search_paths_.push_back("/usr/local/lib/lux-gpu");
 #endif
 
-    // Environment override
+    // Environment override — refused under elevated privileges OR when the
+    // operator explicitly opted out via LUX_GPU_TRUST_ENV=0. An unsanitized
+    // dlopen path on a setuid binary is a free RCE for anyone who can write to
+    // a directory the process can read. Standard hardening: ignore the env on
+    // setuid/setgid execs and on real != effective uid/gid mismatch.
+    if (lux::gpu::internal::env_is_untrusted()) {
+        return;
+    }
     const char* env_path = std::getenv("LUX_GPU_BACKEND_PATH");
     if (env_path && *env_path) {
         // Split by : (Unix) or ; (Windows)
@@ -135,16 +164,18 @@ inline void PluginLoader::init_from_environment() {
         std::string paths(env_path);
         size_t pos = 0;
         while ((pos = paths.find(delim)) != std::string::npos) {
-            search_paths_.insert(search_paths_.begin(), paths.substr(0, pos));
+            std::string entry = paths.substr(0, pos);
+            // Skip empty substrings so "::"/":foo:" doesn't collapse the
+            // search to "/" or duplicate-add an empty path.
+            if (!entry.empty()) {
+                search_paths_.insert(search_paths_.begin(), entry);
+            }
             paths.erase(0, pos + 1);
         }
         if (!paths.empty()) {
             search_paths_.insert(search_paths_.begin(), paths);
         }
     }
-
-    // Also check directory of the core library itself
-    // (plugins often installed alongside core)
 }
 
 inline void PluginLoader::add_search_path(const std::string& path) {
@@ -164,6 +195,64 @@ inline void PluginLoader::scan_directory(const std::string& dir) {
     }
 }
 
+// Validate a freshly-init'd descriptor. Reasons live as fprintf'd diagnostic
+// strings so a misbehaving plugin is easy to identify. Returns true iff every
+// safety cookie is sane AND the critical vtbl slots needed for any context
+// to exist are non-null. Defense-in-depth on top of the abi_version check.
+inline bool validate_backend_desc(const lux_gpu_backend_desc& desc,
+                                  const std::string& path) {
+    if (desc.abi_version != LUX_GPU_BACKEND_ABI_VERSION) {
+        std::fprintf(stderr,
+                     "lux-gpu: backend %s has ABI version %u, expected %u\n",
+                     path.c_str(), desc.abi_version,
+                     LUX_GPU_BACKEND_ABI_VERSION);
+        return false;
+    }
+    if (desc.vtbl_size != sizeof(lux_gpu_backend_vtbl)) {
+        std::fprintf(stderr,
+                     "lux-gpu: backend %s vtbl_size=%u, expected %zu — refusing\n",
+                     path.c_str(),
+                     desc.vtbl_size,
+                     sizeof(lux_gpu_backend_vtbl));
+        return false;
+    }
+    if (!desc.vtbl) {
+        std::fprintf(stderr,
+                     "lux-gpu: backend %s vtbl is null — refusing\n",
+                     path.c_str());
+        return false;
+    }
+    // Spot-check the slots a backend MUST implement to do anything useful:
+    // create_context / destroy_context (lifetime) and buffer_alloc /
+    // buffer_free (data ingress / egress). Without these four the loader's
+    // first interaction with the plugin null-derefs on any tensor op.
+    //
+    // Rationale for the bounded subset (rather than full vtbl walk):
+    //   * sync / get_device_info / get_device_count — every consumer path
+    //     null-checks these before dispatch; missing slot returns NOT_SUPPORTED
+    //     at the call site, not UB. Documented contract in gpu_core.cpp.
+    //   * buffer_alloc_with_data / buffer_copy_* / buffer_get_host_ptr — the
+    //     core's binary_op helper null-checks each before use. A backend that
+    //     advertises only alloc/free still loads, but tensor data round-trips
+    //     return NOT_SUPPORTED at the boundary.
+    //   * op_* slots (tensor ops, crypto, FHE) — explicitly optional per the
+    //     plugin contract; gpu_core.cpp gates every dispatch on a non-null
+    //     slot and surfaces LUX_ERROR_NOT_SUPPORTED if absent.
+    //
+    // The four checked here are the smallest set whose null state cannot be
+    // recovered from at runtime (no fallback path exists). Validators farther
+    // down the stack (validate_backend_desc callers in load_backend{,_from_path})
+    // handle the rest with a non-fatal NOT_SUPPORTED contract.
+    if (!desc.vtbl->create_context  || !desc.vtbl->destroy_context ||
+        !desc.vtbl->buffer_alloc    || !desc.vtbl->buffer_free) {
+        std::fprintf(stderr,
+                     "lux-gpu: backend %s missing critical vtbl slot — refusing\n",
+                     path.c_str());
+        return false;
+    }
+    return true;
+}
+
 inline bool PluginLoader::load_backend(const std::string& name) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -177,11 +266,9 @@ inline bool PluginLoader::load_backend(const std::string& name) {
     // Copy search paths under lock, then search
     std::vector<std::string> paths = search_paths_;
 
-    // Search in all paths (mutex released during dlopen for better concurrency)
+    // Search in all paths
     for (const auto& dir : paths) {
         std::string full_path = dir + "/" + filename;
-        // Note: load_backend_from_path_unlocked would be better but requires refactor
-        // For now, we hold the lock through loading
         DylibHandle handle = open_library(full_path);
         if (!handle) continue;
 
@@ -203,18 +290,17 @@ inline bool PluginLoader::load_backend(const std::string& name) {
         backend->handle = handle;
 
         if (!init_fn(&backend->desc)) {
+            // Backend reports unavailable (no device, missing driver).
+            // Keep the LoadedBackend so we don't repeatedly retry; the
+            // destructor will run dlclose exactly once.
             backend->available = false;
+        } else if (!validate_backend_desc(backend->desc, full_path)) {
+            // ABI / vtbl_size / null-slot mismatch. Drop the dylib explicitly
+            // and continue — we own the close, so null the handle first to
+            // prevent ~LoadedBackend from running a second dlclose on it.
+            backend->close_handle();
+            continue;
         } else {
-            if (backend->desc.abi_version != LUX_GPU_BACKEND_ABI_VERSION) {
-                fprintf(stderr, "lux-gpu: backend %s has ABI version %u, expected %u\n",
-                        full_path.c_str(), backend->desc.abi_version, LUX_GPU_BACKEND_ABI_VERSION);
-#ifdef _WIN32
-                FreeLibrary(handle);
-#else
-                dlclose(handle);
-#endif
-                continue;
-            }
             backend->available = true;
         }
 
@@ -255,18 +341,12 @@ inline bool PluginLoader::load_backend_from_path(const std::string& path) {
     if (!init_fn(&backend->desc)) {
         // Backend reports unavailable (e.g., no GPU)
         backend->available = false;
+    } else if (!validate_backend_desc(backend->desc, path)) {
+        // ABI / vtbl_size / null-slot mismatch. Close once via the helper —
+        // it nulls handle so ~LoadedBackend won't double-close.
+        backend->close_handle();
+        return false;
     } else {
-        // Verify ABI version
-        if (backend->desc.abi_version != LUX_GPU_BACKEND_ABI_VERSION) {
-            fprintf(stderr, "lux-gpu: backend %s has ABI version %u, expected %u\n",
-                    path.c_str(), backend->desc.abi_version, LUX_GPU_BACKEND_ABI_VERSION);
-#ifdef _WIN32
-            FreeLibrary(handle);
-#else
-            dlclose(handle);
-#endif
-            return false;
-        }
         backend->available = true;
     }
 

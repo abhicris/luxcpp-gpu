@@ -31,3 +31,4 @@ generated/
 .DS_Store
 Thumbs.db
 CLAUDE.md
+build_dawn/

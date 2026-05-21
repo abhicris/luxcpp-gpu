@@ -7,6 +7,29 @@
 // using Montgomery multiplication for efficiency.
 //
 // Single canonical implementation used by both cpu_backend.cpp and zk_ops.cpp
+// inside the libluxgpu.dylib ABI.
+//
+// ============================================================================
+// CO-CANONICAL IMPLEMENTATION NOTE
+// ============================================================================
+// A second Fp/Fr Montgomery surface lives at:
+//   luxcpp/crypto/bn254/cpp/bn254_fp.hpp  (namespace lux::crypto::bn254)
+// That copy is the canonical surface for stand-alone CPU crypto components
+// outside the GPU dispatcher tree (Pedersen, multi-pippenger, hash-to-curve,
+// pairing tower, c-abi entry points).
+//
+// This copy (namespace lux::bn254) is the fast-path used directly by the GPU
+// dispatcher — backend ops (cpu_backend.cpp), MSM, KZG-commit, on-curve
+// gates — and ships with the libluxgpu.dylib ABI. Pulling the crypto-tree
+// header in here would inject a deeper dependency graph (pairing tower, fp2,
+// fp6, fp12) that the GPU TU does not need.
+//
+// THE TWO IMPLEMENTATIONS MUST STAY BYTE-EQUAL. Every constant below — Fp
+// modulus, Fr modulus, Montgomery R, R², -m⁻¹ mod 2⁶⁴ — and every reduction
+// step is verified to match the crypto-tree copy via red-team agent
+// cross-checks. When you touch one, mirror the change in the other in the
+// same commit.
+// ============================================================================
 
 #ifndef LUX_BN254_FIELD_HPP
 #define LUX_BN254_FIELD_HPP
@@ -120,24 +143,29 @@ inline const U256& FR_MODULUS() {
     return m;
 }
 
-// R = 2^256 mod r (Montgomery R)
+// R = 2^256 mod r (Montgomery R) — BN254 scalar field.
+// Computed: (1 << 256) % r = 6350874878119819312338956282401532410528162663560392320966563075034087161851
+//                          = 0x0e0a77c19a07df2f666ea36f7879462e36fc76959f60cd29ac96341c4ffffffb
+// Matches gnark-crypto/ecc/bn254/fr internal Montgomery R representation.
 inline const U256& FR_R() {
     static const U256 r(
-        0xd35d438dc58f0d9dULL,
-        0x0a78eb28f5c70b3dULL,
-        0x666ea36f7879462cULL,
+        0xac96341c4ffffffbULL,
+        0x36fc76959f60cd29ULL,
+        0x666ea36f7879462eULL,
         0x0e0a77c19a07df2fULL
     );
     return r;
 }
 
-// R^2 mod r
+// R^2 mod r — BN254 scalar field.
+// Matches gnark-crypto v0.20.1 ecc/bn254/fr/element.go rSquare exactly:
+//   {1997599621687373223, 6052339484930628067, 10108755138030829701, 150537098327114917}
 inline const U256& FR_R2() {
     static const U256 r2(
-        0xf32cfc5b538afa89ULL,
-        0xb5e71911d44501fbULL,
-        0x47ab1eff0a417ff6ULL,
-        0x06d89f71cab8351fULL
+        0x1bb8e645ae216da7ULL,
+        0x53fe3ab1e35c59e3ULL,
+        0x8c49833d53bb8085ULL,
+        0x0216d0b17f4e44a5ULL
     );
     return r2;
 }
@@ -360,87 +388,231 @@ inline U256 fp_inv(const U256& a) {
 }
 
 // =============================================================================
-// Poseidon2 for BN254 (t=3, RF=8, RP=56)
+// Poseidon2 for BN254 scalar field Fr
+//
+// Canonical parameters: t=2, rF=6, rP=50, sBox degree d=5.
+// Reference: gnark-crypto v0.20.1 (github.com/consensys/gnark-crypto),
+//   ecc/bn254/fr/poseidon2 — NewDefaultPermutation() / Compress(L, R).
+// Round constants seeded by Keccak-256 chain with prefix
+//   "Poseidon2-BN254[t=2,rF=6,rP=50,d=5]"
+// and bit-exact match the canonical values in
+//   luxcpp/crypto/poseidon/cpp/poseidon_constants.hpp (gnark-derived).
+//
+// External matrix M_E = [[2,1],[1,2]]:
+//   sum = s0 + s1
+//   s0' = s0 + sum   (= 2*s0 + s1)
+//   s1' = s1 + sum   (= s0 + 2*s1)
+//
+// Internal matrix M_I = [[2,1],[1,3]]:
+//   sum = s0 + s1
+//   s0' = s0 + sum    (= 2*s0 + s1)
+//   s1' = 2*s1 + sum  (= s0 + 3*s1)
+//
+// Compress(L, R) contract (gnark Davies-Meyer-like):
+//   (s0, s1) := permutation(L, R)
+//   output  := s1 + R                  (mod r)
 // =============================================================================
 
-// Round constants - derived from Poseidon2 specification
-inline const U256* poseidon2_round_constants() {
-    static const U256 RC[] = {
-        U256(0x0ee9a592ba9a9518ULL, 0xd1b819a7f08af6bcULL, 0x9e5ab26e5a2c5a84ULL, 0x2f28e3bfa6a61876ULL),
-        U256(0xa54c664ae5b9e8adULL, 0x5a7e5f4c8d1e2f3aULL, 0x1b2c3d4e5f6a7b8cULL, 0x0d1e2f3a4b5c6d7eULL),
-        U256(0xb5c55df06f4c52c9ULL, 0x2e3f4a5b6c7d8e9fULL, 0x3a4b5c6d7e8f9a0bULL, 0x1c2d3e4f5a6b7c8dULL),
-        U256(0xc6e633e0e0e6e6e6ULL, 0x4f5a6b7c8d9e0f1aULL, 0x5b6c7d8e9f0a1b2cULL, 0x2d3e4f5a6b7c8d9eULL),
-        U256(0xd7f744f1f1f7f7f7ULL, 0x6a7b8c9d0e1f2a3bULL, 0x7c8d9e0f1a2b3c4dULL, 0x3e4f5a6b7c8d9e0fULL),
-        U256(0xe8a855a2a2a8a8a8ULL, 0x8b9c0d1e2f3a4b5cULL, 0x9d0e1f2a3b4c5d6eULL, 0x4f5a6b7c8d9e0f1aULL),
-        U256(0xf9b966b3b3b9b9b9ULL, 0x0c1d2e3f4a5b6c7dULL, 0x1e2f3a4b5c6d7e8fULL, 0x5a6b7c8d9e0f1a2bULL),
-        U256(0x0aca77c4c4cacacacULL, 0x2d3e4f5a6b7c8d9eULL, 0x3f4a5b6c7d8e9f0aULL, 0x6b7c8d9e0f1a2b3cULL),
-        U256(0x1bdb88d5d5dbdbdbULL, 0x4e5f6a7b8c9d0e1fULL, 0x5a6b7c8d9e0f1a2bULL, 0x7c8d9e0f1a2b3c4dULL),
-        U256(0x2cec99e6e6ececeULL, 0x6f7a8b9c0d1e2f3aULL, 0x7b8c9d0e1f2a3b4cULL, 0x8d9e0f1a2b3c4d5eULL),
-        U256(0x3dfdaaf7f7fdfdfdULL, 0x8a9b0c1d2e3f4a5bULL, 0x9c0d1e2f3a4b5c6dULL, 0x9e0f1a2b3c4d5e6fULL),
-        U256(0x4e0ebb08080e0e0eULL, 0x0b1c2d3e4f5a6b7cULL, 0x1d2e3f4a5b6c7d8eULL, 0x0f1a2b3c4d5e6f7aULL),
-        U256(0x5f1fcc19191f1f1fULL, 0x2c3d4e5f6a7b8c9dULL, 0x3e4f5a6b7c8d9e0fULL, 0x1a2b3c4d5e6f7a8bULL),
-        U256(0x6a2add2a2a2a2a2aULL, 0x4d5e6f7a8b9c0d1eULL, 0x5f6a7b8c9d0e1f2aULL, 0x2b3c4d5e6f7a8b9cULL),
-        U256(0x7b3bee3b3b3b3b3bULL, 0x6e7f8a9b0c1d2e3fULL, 0x7a8b9c0d1e2f3a4bULL, 0x3c4d5e6f7a8b9c0dULL),
-        U256(0x8c4cff4c4c4c4c4cULL, 0x8f9a0b1c2d3e4f5aULL, 0x9b0c1d2e3f4a5b6cULL, 0x4d5e6f7a8b9c0d1eULL),
+// gnark-crypto BN254 Poseidon2 (t=2, rF=6, rP=50, d=5) canonical round keys,
+// big-endian 32-byte hex from luxcpp/crypto/poseidon/cpp/poseidon_constants.hpp.
+//
+// Layout: 3 pre-full rounds (2 lanes each) + 50 partial rounds (1 lane) + 3
+// post-full rounds (2 lanes each). Total 3*2 + 50 + 3*2 = 62 field elements.
+constexpr const char* P2_FULL_PRE_HEX[3][2] = {
+    { "0x1da4d6adfb0d0b494584f763db50a81908580a5f5e295e168b9b8d31770fac4f",
+      "0x0946129a2e33b4e819707a56a3b3790eab80d0a0c7a0c63451fab2a59acc074c" },
+    { "0x2a39b9d5376afd35580abd6952986570867b87303b07140268794dad4b8f82ea",
+      "0x27605717d1245c20c546b3c7014e5fa3e4a70e66ecd6de5d32448eea5e3069b2" },
+    { "0x24c896cb2594e17b973653193a470ed7e771ebb09a228d638e50809c03773632",
+      "0x0911096c45dd9cda0d61d783957003db6d8701c7869a919ad8042e1b7d597a49" },
+};
+
+constexpr const char* P2_PARTIAL_HEX[50] = {
+    "0x26ff6166f1e4b99e27eee6d352a8ce26f1daba01aad28021f11f38a70603afdc",
+    "0x008e2faedcf76d08ad6591ff90e50fea79bcb5e18cfb7d954d5b89437bf64b7e",
+    "0x19c9da2379b598ace3ad4d1872470830f6184a3cec71eeb632f98820eb353d78",
+    "0x0f7c4eb15d8b0b62a8f6a090ec9610a2ab3dfcdb57e2539aa459a40583dfe96b",
+    "0x18b99417dc26b5e079750eba282362d1d46900b47dd5ff809171588b08ac3983",
+    "0x1ee044081160b3eee2d4493feab82141c73f1c054b76320a8848af08a8d91a26",
+    "0x29bb95c8763efd3e0e87f5df12ee8a150455b6d7a14780d19122220366c258dc",
+    "0x22c23eec9cb13ff8a3ee9a363d740653215e8991f7f9ec12067b4705e9a5c9fb",
+    "0x23589e033a31a667680c8b18926c3be09115c7644c4f905cc7deefc1690b42dc",
+    "0x304e99b887f2e1e92c9c0cde5f2bdd4764f60b98a219f1f0dd64ec938a6a247c",
+    "0x22e817865236ad3a76fbe88bbdf31fcae792f326271d53a3a493b2de7f7d8b4c",
+    "0x10c9efe573e86fa5b238a3f5c70a00bf02bc7dcfcc4878e026b77c881dc8b1c9",
+    "0x0a94f16be920d85f4d6f80e745c6bddbc084f309edffef023ea283c72b89bbb6",
+    "0x23ed72b4d01d14e3c7888fedb770494abc2c1ea81d6465b5df3da0ebcd69101a",
+    "0x17c5115640e4cebeed0e6cbb511ac38498df815a77cb162de8d8f1022eb6bb74",
+    "0x2e507fcca290d0d9cf765245750eb04773e09e1fc813959fb99680a82772e4fc",
+    "0x0d4a98999f5b39176af6cce65c8d12162433f055cb71d70dfc8803013292bbbf",
+    "0x238d8022cc09c21ab3c01261a03dc125321d829e22a7a3b7a1bd3c335eccfa21",
+    "0x010cd8e4c2b7051cb81dc8292e35d8e943ce365613d5b39770e454ed9f4ae165",
+    "0x088027e54f2a3604b11178cf0ea3c6aa861173a90fb231238e03539590ecc027",
+    "0x1b840f5311a2b1d4b4cd7aa7e5a9a6d161165468daa938108302b73e464819db",
+    "0x2bf51a5da1828a1cf9b764b1e16c15929a3a346e44198ea0cb366fcd8db78dc1",
+    "0x206ad089d8d296ffe68a6a86767a7fe726b8872f9c7beef9d56a3a50f6f23827",
+    "0x24d19193171494fa1a54e0a99ac16d05eaec4b6d617c7c199fc07ff88eac550c",
+    "0x1dd654a2ca9d9f24f33d88246a40dfb32c40662278b9c0b995d9f9fbaf152138",
+    "0x0d171025c925f6e259d20ecbd3a601108c85f05b0fe7793b8acf57f3789785e4",
+    "0x055bef435a43aec245cd99ccb0f7c8791d9e8cf2b80d95dd98b9908fed877d55",
+    "0x10d2ac8c61c8a2e88a2a3f42d9359a14be63d0ad4cfd9f203b75765d0e595f0e",
+    "0x103479710e70996982a84057ec3ba6b2254d7966ddc41e85296e3d0790dcfa56",
+    "0x2a366f0448fda3c05914ffb48c765da8de96f9aa340db1638225f8372921807b",
+    "0x16be0fb8ef62da17919b6e0378d00594153bb8899aeb686c04626b63285837a4",
+    "0x0417038500e9d06c60abbc7f0d0d24c32dec8a0b2aa5a4d52cfd8c78a15bc370",
+    "0x26a6873b43ffd2ccf66ec6f4493ff9b54f4d76480bc486a3e5a0308fdd013812",
+    "0x0a3314a838f32630a96251914fe5ad262f3db9b2aa8aa9f7391922d36278c498",
+    "0x0fde0c5429a6beb07f462d4821f48f86aeadb46a090b15a044f4b59399027da4",
+    "0x0abc2d5049972a6b9b357e4163793b0bb517e1eb535a984df11a1c89cda2c8a9",
+    "0x0dab51d6e3ebfa661d21722fb21e55051b427a5f173f7f17735205dbb77c464e",
+    "0x29c36622598b511d51af6cc37123652fb21be5c2d68fb8efe9b92e70a8c1ae03",
+    "0x2c03ec80adac2a33ae846bc0b700d0bcc41c4096e53ac6990d6bbe7ea2fbc85c",
+    "0x0918fdbe9cf3a59fbdb4c6852d065105317303116017d893b8b521e3cebe1e0d",
+    "0x1f19ec22e69ca33f599dd13cd7e495a8176a79df4f7acf79a9d2135acabe2359",
+    "0x1c4b037c8ae85ee1eb32b872eb7f76928c4c76b29ceb001346447b2911080704",
+    "0x2b68900ed906616d6c826d0bde341766ba3131e04d420de5af0a69c534efd8db",
+    "0x20ca92aa222fcc69448f8dac653c8daaa180ff6dfb397cef723d4f0c782bc7f0",
+    "0x10d22d05bdff6bb375276fc82057db337045a5ab7ac053941f6186289b66b2b6",
+    "0x0b1ffdbb529367bb98f32ba45784cb435aa910b4a00636d1e5ca79e88bdd6cd9",
+    "0x2da32b38e7984bc2ed757ec705eccf8282c7b4f82e5e515f6f89bcc33022ce9f",
+    "0x042593ad87403f6d2674b8b55a886725b87eb33958031e94d292cecc6abed1bb",
+    "0x181fa1b4d067783a19d7367bf49b3f01051faedab463a6de9308fbd6e7d419f1",
+    "0x15aaa6cc9b7900b15683c95515c26028a8e35b00ed8a815c34927188c60de660",
+};
+
+constexpr const char* P2_FULL_POST_HEX[3][2] = {
+    { "0x1bf28a93209084bbbc63234f057254c280b1a636f5a0eced6787320212f75a7a",
+      "0x1cdb8c8bee5426f02cd9e229776118f156273b312f805c8e6f8c9d81a620cb6f" },
+    { "0x08299c0abf196d53162e0facb5f1876f516df2505cc387a0f8ea0e8760d5ca7e",
+      "0x221643d205fe82778a7b7b58cb65c4962d76c0072cabd1124117269d7c710b8a" },
+    { "0x2d036a95f81cf49bb7a0143a28c88767f6bd10c3f74b22db487920d43343dbff",
+      "0x08a50897c06aafe6ea414fb1bceca2267cd4a39486729fbc6d5d1bb7a172ebd2" },
+};
+
+// Parse a "0x..." big-endian 32-byte hex string into a canonical U256 with
+// little-endian limbs. Truncates / pads to 64 hex chars. Skips leading 0x.
+inline U256 u256_from_be_hex(const char* s) {
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    // bytes[0] is MSB, bytes[31] is LSB.
+    uint8_t bytes[32] = {0};
+    int len = 0; while (s[len]) ++len;
+    int pad = 64 - len;
+    if (pad < 0) pad = 0;  // truncate input never expected for our 32B hex
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
     };
-    return RC;
+    for (int i = 0; i < len; ++i) {
+        int nibble = hex(s[i]);
+        int dst = (pad + i) / 2;
+        if ((pad + i) % 2 == 0) bytes[dst] = (uint8_t)(nibble << 4);
+        else bytes[dst] |= (uint8_t)nibble;
+    }
+    // limb 3 = bytes[0..7], limb 0 = bytes[24..31] (BE → LE limb layout).
+    U256 r;
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* p = bytes + (3 - i) * 8;
+        r.limbs[i] = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
+                     ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+                     ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+                     ((uint64_t)p[6] <<  8) | ((uint64_t)p[7]);
+    }
+    return r;
 }
 
-constexpr size_t POSEIDON2_NUM_RC = 16;
+// Round-key cache in Montgomery form. Parsed once on first use.
+struct Poseidon2T2Keys {
+    U256 full_pre[3][2];
+    U256 partial[50];
+    U256 full_post[3][2];
+    bool loaded;
+};
 
-// Poseidon2 compression function: H(left, right) -> output
+inline Poseidon2T2Keys& p2_keys() {
+    static Poseidon2T2Keys k = {};
+    if (!k.loaded) {
+        for (int i = 0; i < 3; ++i) {
+            k.full_pre[i][0]  = fr_to_mont(u256_from_be_hex(P2_FULL_PRE_HEX[i][0]));
+            k.full_pre[i][1]  = fr_to_mont(u256_from_be_hex(P2_FULL_PRE_HEX[i][1]));
+        }
+        for (int i = 0; i < 50; ++i) {
+            k.partial[i]      = fr_to_mont(u256_from_be_hex(P2_PARTIAL_HEX[i]));
+        }
+        for (int i = 0; i < 3; ++i) {
+            k.full_post[i][0] = fr_to_mont(u256_from_be_hex(P2_FULL_POST_HEX[i][0]));
+            k.full_post[i][1] = fr_to_mont(u256_from_be_hex(P2_FULL_POST_HEX[i][1]));
+        }
+        k.loaded = true;
+    }
+    return k;
+}
+
+// External matrix M_E = [[2,1],[1,2]]:
+//   sum = s0 + s1; s0 += sum; s1 += sum  (operates on Montgomery form)
+inline void p2_mat_external(U256& s0, U256& s1) {
+    U256 sum = fr_add(s0, s1);
+    s0 = fr_add(s0, sum);
+    s1 = fr_add(s1, sum);
+}
+
+// Internal matrix M_I = [[2,1],[1,3]]:
+//   sum = s0 + s1; s0 += sum; s1 = 2*s1 + sum
+inline void p2_mat_internal(U256& s0, U256& s1) {
+    U256 sum = fr_add(s0, s1);
+    s0 = fr_add(s0, sum);
+    U256 two_s1 = fr_add(s1, s1);
+    s1 = fr_add(two_s1, sum);
+}
+
+// Poseidon2-BN254 (t=2) compress: gnark Compress(L, R) returns
+//   permutation(L, R)[1] + R   (mod r)
+// where L, R, and the return are canonical (non-Montgomery) Fr elements.
+//
+// Inputs and output of `poseidon2_compress` are canonical Fr (caller-side
+// representation matching `cpu_op_poseidon2_hash`'s u64-limb little-endian).
 inline void poseidon2_compress(U256* out, const U256* left, const U256* right) {
-    constexpr int RF = 8;   // Full rounds
-    constexpr int RP = 56;  // Partial rounds
+    const Poseidon2T2Keys& k = p2_keys();
 
-    const U256* RC = poseidon2_round_constants();
+    // Lift L, R into Montgomery form. Save original R (canonical) for the
+    // post-permutation feed-forward sum.
+    U256 s0 = fr_to_mont(*left);
+    U256 s1 = fr_to_mont(*right);
+    U256 r_mont = s1;  // == fr_to_mont(*right)
 
-    // Initialize state: [0, left, right] in Montgomery form
-    U256 state[3];
-    state[0] = fr_to_mont(U256(0));
-    state[1] = fr_to_mont(*left);
-    state[2] = fr_to_mont(*right);
+    // Initial external matrix (gnark performs M_E before the first round).
+    p2_mat_external(s0, s1);
 
-    size_t rc_idx = 0;
-
-    // Full rounds (first half)
-    for (int r = 0; r < RF / 2; r++) {
-        for (int i = 0; i < 3; i++) {
-            state[i] = fr_add(state[i], RC[rc_idx++ % POSEIDON2_NUM_RC]);
-            state[i] = fr_pow5(state[i]);
-        }
-        // External MDS: sum all then add back
-        U256 sum = fr_add(fr_add(state[0], state[1]), state[2]);
-        for (int i = 0; i < 3; i++) {
-            state[i] = fr_add(state[i], sum);
-        }
+    // 3 pre-full rounds: addRK → sBox both → matExternal
+    for (int i = 0; i < 3; ++i) {
+        s0 = fr_add(s0, k.full_pre[i][0]);
+        s1 = fr_add(s1, k.full_pre[i][1]);
+        s0 = fr_pow5(s0);
+        s1 = fr_pow5(s1);
+        p2_mat_external(s0, s1);
     }
 
-    // Partial rounds (S-box only on first element)
-    for (int r = 0; r < RP; r++) {
-        state[0] = fr_add(state[0], RC[rc_idx++ % POSEIDON2_NUM_RC]);
-        state[0] = fr_pow5(state[0]);
-        // Internal matrix: diag(1,1,2) + J
-        U256 sum = fr_add(fr_add(state[0], state[1]), state[2]);
-        state[0] = fr_add(state[0], sum);
-        state[1] = fr_add(state[1], sum);
-        state[2] = fr_add(fr_add(state[2], state[2]), sum);
+    // 50 partial rounds: addRK (lane 0 only) → sBox (lane 0 only) → matInternal
+    for (int i = 0; i < 50; ++i) {
+        s0 = fr_add(s0, k.partial[i]);
+        s0 = fr_pow5(s0);
+        p2_mat_internal(s0, s1);
     }
 
-    // Full rounds (second half)
-    for (int r = 0; r < RF / 2; r++) {
-        for (int i = 0; i < 3; i++) {
-            state[i] = fr_add(state[i], RC[rc_idx++ % POSEIDON2_NUM_RC]);
-            state[i] = fr_pow5(state[i]);
-        }
-        U256 sum = fr_add(fr_add(state[0], state[1]), state[2]);
-        for (int i = 0; i < 3; i++) {
-            state[i] = fr_add(state[i], sum);
-        }
+    // 3 post-full rounds: addRK → sBox both → matExternal
+    for (int i = 0; i < 3; ++i) {
+        s0 = fr_add(s0, k.full_post[i][0]);
+        s1 = fr_add(s1, k.full_post[i][1]);
+        s0 = fr_pow5(s0);
+        s1 = fr_pow5(s1);
+        p2_mat_external(s0, s1);
     }
 
-    // Output is state[1], convert from Montgomery
-    *out = fr_from_mont(state[1]);
+    // Davies-Meyer feed-forward: out = s1 + R_mont  (all in Montgomery), then
+    // convert out of Montgomery. Equivalently fr_to_mont(fr_from_mont(s1) + *right).
+    U256 sum_mont = fr_add(s1, r_mont);
+    *out = fr_from_mont(sum_mont);
 }
 
 // =============================================================================
@@ -612,6 +784,85 @@ inline G1Affine g1_to_affine(const G1Projective& p) {
     a.infinity = false;
 
     return a;
+}
+
+// =============================================================================
+// On-curve validation
+//
+// BN254 G1 short Weierstrass: y² = x³ + 3 (a = 0, b = 3) over Fp.
+// In Jacobian projective (X, Y, Z), the relation becomes
+//   Y² = X³ + 3·Z⁶  (mod p)
+// Point at infinity (Z = 0) is trivially on-curve. Single perimeter check
+// guards downstream add / double / scalar-mul ladders by induction.
+//
+// All inputs are expected in Montgomery form (same convention as the rest
+// of this file). The curve constant 3 is lifted to Montgomery once via
+// fp_to_mont and cached.
+// =============================================================================
+
+inline const U256& g1_b_mont() {
+    static const U256 b = fp_to_mont(U256(3));
+    return b;
+}
+
+inline bool g1_is_on_curve(const G1Projective& p) {
+    if (p.is_infinity()) return true;
+    U256 y2  = fp_square(p.y);
+    U256 x2  = fp_square(p.x);
+    U256 x3  = fp_mul(x2, p.x);
+    U256 z2  = fp_square(p.z);
+    U256 z4  = fp_square(z2);
+    U256 z6  = fp_mul(z4, z2);
+    U256 bz6 = fp_mul(g1_b_mont(), z6);
+    U256 rhs = fp_add(x3, bz6);
+    return y2 == rhs;
+}
+
+inline bool g1_is_on_curve_affine(const G1Affine& p) {
+    if (p.infinity) return true;
+    U256 y2  = fp_square(p.y);
+    U256 x2  = fp_square(p.x);
+    U256 x3  = fp_mul(x2, p.x);
+    U256 rhs = fp_add(x3, g1_b_mont());
+    return y2 == rhs;
+}
+
+// =============================================================================
+// Canonical Jacobian representation for cross-backend determinism.
+//
+// Problem: Jacobian projective (X, Y, Z) is non-unique — the same affine point
+// has infinitely many (λ²X, λ³Y, λZ) representations for λ ≠ 0. Two backends
+// that compute the same MSM via different addition orders will produce
+// algebraically-equal projective points whose raw limbs differ, breaking
+// consensus on a chain that compares result bytes byte-exact.
+//
+// Solution: canonicalize the output by converting to affine (Z=1) then promoting
+// back into projective coordinates with Z = R mod p (Montgomery 1). This gives
+// exactly ONE representative per curve point. The point at infinity canonicalizes
+// to (0, 0, 0) so the all-zero-limbs comparison continues to be the infinity
+// predicate that every backend tests against.
+//
+// Cost: one Fp inversion + a couple of multiplications. Negligible vs the MSM
+// body itself, paid once at the end.
+//
+// Contract: matches the Montgomery-form layout used everywhere in this tree —
+// `x_mont = x * R mod p`, `y_mont = y * R mod p`, `z = R mod p` for non-identity;
+// `(0, 0, 0)` for identity.
+// =============================================================================
+inline G1Projective g1_canonicalize_proj(const G1Projective& p) {
+    G1Projective r;
+    if (p.is_infinity()) {
+        // Identity → all-zero. Every backend agrees on this representation.
+        r.x = U256();
+        r.y = U256();
+        r.z = U256();
+        return r;
+    }
+    G1Affine a = g1_to_affine(p);
+    r.x = a.x;
+    r.y = a.y;
+    r.z = FP_R();  // Montgomery 1
+    return r;
 }
 
 } // namespace bn254

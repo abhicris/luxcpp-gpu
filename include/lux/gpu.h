@@ -133,7 +133,10 @@ LuxBackend lux_gpu_backend(LuxGPU* gpu);
 // Get backend name string
 const char* lux_gpu_backend_name(LuxGPU* gpu);
 
-// Switch backend at runtime
+// Switch backend at runtime. Returns LUX_ERROR_INVALID_ARGUMENT if any
+// LuxTensor created against the current backend is still alive — destroy
+// outstanding tensors before swapping backends. Returns
+// LUX_ERROR_BACKEND_NOT_AVAILABLE if the target backend isn't loadable.
 LuxError lux_gpu_set_backend(LuxGPU* gpu, LuxBackend backend);
 
 // Get device info
@@ -291,6 +294,23 @@ typedef struct {
 // This is the EVM ecrecover precompile, batched for GPU parallelism.
 // Each GPU thread processes one signature independently.
 //
+// =============================================================================
+// Signature malleability — low-s vs high-s
+// =============================================================================
+// This batch accepts BOTH low-s (s ≤ n/2) and high-s (s > n/2) signatures.
+// That matches the Ethereum 0x01 ecrecover precompile semantics — the
+// precompile recovers an address from any (r, s, v) triple in range
+// regardless of which side of n/2 s falls on. It does NOT match EIP-2's
+// strict low-s rule that ethereum txpool / EIP-155 transactions enforce
+// at the consensus layer above the precompile.
+//
+// Address recovery is unchanged by s-malleability: (r, s, v) and (r, n-s, v')
+// produce the SAME recovered public key (and therefore the same address) up
+// to a flip of the recovery-id parity. Callers that need to reject malleable
+// signatures (EIP-2 enforcement, txpool admission, replay protection on
+// non-precompile signature surfaces) MUST check `s <= n/2` separately —
+// this function does not.
+//
 // Returns LUX_OK on success (individual failures are indicated by valid=0
 // in the output; the batch call itself only fails on argument errors).
 LuxError lux_gpu_ecrecover_batch(LuxGPU* gpu,
@@ -411,19 +431,25 @@ LuxError lux_poly_mul(LuxGPU* gpu,
 // FHE Operations: TFHE
 // =============================================================================
 
-// TFHE programmable bootstrap: evaluates LUT on encrypted input
+// TFHE programmable bootstrap: evaluates the LUT encoded in test_poly on the
+// encrypted input. BSK shape: [n_lwe][(k+1)*l][k+1][N] u64. lwe_out length
+// is k*N + 1; k = 0 is rejected as INVALID_ARGUMENT. The gadget contract
+// B = 2^base_log requires l * base_log <= log2(q); otherwise the bottom
+// gadget level collapses to zero.
 LuxError lux_tfhe_bootstrap(LuxGPU* gpu,
                             const uint64_t* lwe_in,       // Input LWE [n_lwe + 1]
-                            uint64_t* lwe_out,            // Output LWE [N + 1]
+                            uint64_t* lwe_out,            // Output LWE [k*N + 1]
                             const uint64_t* bsk,          // Bootstrapping key
                             const uint64_t* test_poly,    // Test polynomial (LUT)
                             uint32_t n_lwe,               // Input LWE dimension
-                            uint32_t N,                   // GLWE polynomial degree
-                            uint32_t k,                   // GLWE dimension
+                            uint32_t N,                   // GLWE polynomial degree (power of two)
+                            uint32_t k,                   // GLWE dimension (>= 1)
                             uint32_t l,                   // Decomposition levels
+                            uint32_t base_log,            // Bits per gadget digit (B = 2^base_log)
                             uint64_t q);                  // Modulus
 
-// TFHE key switching: changes LWE key
+// TFHE key switching: changes LWE key. KSK rows encode an LWE encryption
+// (under the OUT key) of -s_{in_idx} * q / B^{level+1}, B = 2^base_log.
 LuxError lux_tfhe_keyswitch(LuxGPU* gpu,
                             const uint64_t* lwe_in,       // Input LWE [n_in + 1]
                             uint64_t* lwe_out,            // Output LWE [n_out + 1]
@@ -434,16 +460,138 @@ LuxError lux_tfhe_keyswitch(LuxGPU* gpu,
                             uint32_t base_log,            // Base log
                             uint64_t q);                  // Modulus
 
-// Blind rotation: rotates polynomial accumulator by encrypted amount
+// Blind rotation: rotates polynomial accumulator by encrypted amount.
+// Same BSK shape and gadget contract as lux_tfhe_bootstrap.
 LuxError lux_blind_rotate(LuxGPU* gpu,
                           uint64_t* acc,                  // Accumulator GLWE [(k+1) * N]
                           const uint64_t* bsk,            // Bootstrapping key
                           const uint64_t* lwe_a,          // LWE 'a' coefficients [n_lwe]
                           uint32_t n_lwe,                 // LWE dimension
-                          uint32_t N,                     // GLWE polynomial degree
-                          uint32_t k,                     // GLWE dimension
+                          uint32_t N,                     // GLWE polynomial degree (power of two)
+                          uint32_t k,                     // GLWE dimension (>= 1)
                           uint32_t l,                     // Decomposition levels
+                          uint32_t base_log,              // Bits per gadget digit (B = 2^base_log)
                           uint64_t q);                    // Modulus
+
+// =============================================================================
+// FHE Helpers — small inspectors and parameter validators exposed so that
+// callers can pre-check inputs before dispatching to the heavy ops above.
+// Each helper is stateless and constant-time over its inputs.
+// =============================================================================
+
+// Returns true iff N is a power of two in (0, 2^20]. Matches the validation
+// inside lux_tfhe_bootstrap / lux_blind_rotate.
+bool lux_fhe_is_valid_N(uint32_t N);
+
+// Returns true iff (l, base_log) satisfies the gadget contract on a 64-bit
+// modulus q: l in [1, 64], base_log in [1, 64], l*base_log <= 64. The bottom
+// gadget level q / B^l collapses to zero when l*base_log >= 64.
+bool lux_fhe_is_valid_gadget(uint32_t l, uint32_t base_log);
+
+// Returns true iff the full TFHE-AP PBS parameter set is well-formed:
+// k >= 1, N a power of two in (0, 2^20], gadget contract holds, q != 0.
+bool lux_fhe_is_valid_pbs(uint32_t n_lwe, uint32_t N, uint32_t k,
+                          uint32_t l, uint32_t base_log, uint64_t q);
+
+// Total BSK length in u64 words: n_lwe * (k+1) * l * (k+1) * N.
+// Returns 0 if the parameters fail lux_fhe_is_valid_pbs.
+size_t lux_fhe_bsk_words(uint32_t n_lwe, uint32_t N, uint32_t k, uint32_t l);
+
+// KSK length in u64 words: n_in * l * (n_out + 1).
+// Returns 0 if any of (n_in, n_out, l, base_log) is degenerate.
+size_t lux_fhe_ksk_words(uint32_t n_in, uint32_t n_out,
+                          uint32_t l, uint32_t base_log);
+
+// Output LWE length for sample-extract: k*N + 1.
+// Returns 0 if k = 0 or N is not a power of two.
+size_t lux_fhe_lwe_out_words(uint32_t N, uint32_t k);
+
+// Accumulator GLWE length: (k+1) * N.
+// Returns 0 if k = 0 or N is not a power of two.
+size_t lux_fhe_acc_words(uint32_t N, uint32_t k);
+
+// Suggested base_log for a given l on a 64-bit modulus q: floor(log2(q) / l)
+// clamped to [1, 64]. Returns 0 when l = 0 or q = 0.
+uint32_t lux_fhe_suggest_base_log(uint32_t l, uint64_t q);
+
+// Signed-digit decomposition of one u64 value at gadget level under base_log.
+// Returns the centered digit (range [-2^{base_log-1}, 2^{base_log-1})).
+// Helper exposed so callers can build BSK / KSK fixtures with the exact
+// gadget encoding the bootstrap consumes.
+//
+// IMPORTANT: this is the legacy per-digit form. It extracts each digit
+// INDEPENDENTLY (no carry propagation), so for typical inputs the per-digit
+// residue can be as large as q/B. For numerically-stable PBS / keyswitch use
+// lux_fhe_signed_decomp_all below, which carry-propagates and bounds the
+// total residue at q/B^l.
+int64_t lux_fhe_signed_decomp_digit(uint64_t value,
+                                     uint32_t level, uint32_t base_log);
+
+// Carry-propagating signed-radix decomposition. Writes l digits into out[],
+// top-down: out[0] has gadget weight q/B (largest), out[l-1] has weight
+// q/B^l (smallest). |out[lvl]| <= B/2. Aggregate approximation error is
+// bounded by q/B^l, matching OpenFHE's SignedDigitDecompose. Returns false
+// (and leaves out[] unchanged) if (l, base_log) fail lux_fhe_is_valid_gadget.
+bool lux_fhe_signed_decomp_all(uint64_t value, uint32_t l, uint32_t base_log,
+                                int64_t* out);
+
+// Compute a_tilde = round(a * 2N / q) mod 2N (the rotation amount used by the
+// blind-rotation loop). Exposes the exact rounding the implementation uses.
+uint32_t lux_fhe_compute_a_tilde(uint64_t a, uint32_t N, uint64_t q);
+
+// Encode plaintext m ∈ [0, modulus) as Δ · m mod q where Δ = q / modulus.
+// Test-vector helper to keep callers from re-implementing the same encoding
+// inconsistently across the test suite.
+uint64_t lux_fhe_encode_message(uint64_t m, uint64_t modulus, uint64_t q);
+
+// Decode an LWE phase to its nearest multiple of Δ = q / modulus, returning
+// the message in [0, modulus). Inverse of lux_fhe_encode_message under noise
+// up to Δ/2.
+uint64_t lux_fhe_decode_phase(uint64_t phase, uint64_t modulus, uint64_t q);
+
+// Returns the canonical "plateau" test polynomial used by the FHE test
+// suite: coefficients in [N/4, 3N/4) take value Delta, all other slots are
+// zero. Writes N words into out. Returns false if N is not a valid PBS N.
+// Use to drive bootstrap correctness tests with a wide noise margin.
+bool lux_fhe_test_poly_plateau(uint32_t N, uint64_t Delta, uint64_t* out);
+
+// Returns the canonical "half-plane" test polynomial: 0 for i < N/2, Delta
+// for i >= N/2. Conventional TFHE LUT for a single bit; sensitive to
+// noise at the N/2 boundary.
+bool lux_fhe_test_poly_half(uint32_t N, uint64_t Delta, uint64_t* out);
+
+// Returns gadget[lvl] = q >> ((lvl+1) * base_log). Convenience that mirrors
+// the bootstrap and keyswitch internal gadget construction exactly.
+// Returns 0 on invalid (l, base_log) — note this matches the contract that
+// the bottom gadget collapses to 0 when l*base_log >= 64.
+uint64_t lux_fhe_gadget_value(uint32_t level, uint32_t base_log, uint64_t q);
+
+// Reconstruct val ≈ Σ digit[lvl] · gadget[lvl] mod q, in canonical Z_q.
+// `digits` is l-long, top-down, signed. Returns 0 on validation failure.
+// The reconstruction error |reconstructed - val| is bounded by q/B^l for
+// digits returned from lux_fhe_signed_decomp_all.
+uint64_t lux_fhe_gadget_reconstruct(const int64_t* digits, uint32_t l,
+                                     uint32_t base_log, uint64_t q);
+
+// Total decomp scratch length in i64 words: (k+1) * l * N. Mirrors the
+// internal scratch the blind-rotation step allocates per AP iteration.
+// Returns 0 on validation failure.
+size_t lux_fhe_decomp_words(uint32_t N, uint32_t k, uint32_t l);
+
+// Validate KSK-shape parameters independently of PBS-shape parameters.
+// Returns true iff (n_in, n_out, l, base_log) is well-formed and q != 0.
+bool lux_fhe_is_valid_keyswitch(uint32_t n_in, uint32_t n_out, uint32_t l,
+                                 uint32_t base_log, uint64_t q);
+
+// Convenience: returns the LWE-input length for keyswitch = n_in + 1, or 0.
+size_t lux_fhe_keyswitch_in_words(uint32_t n_in);
+
+// Convenience: returns the LWE-output length for keyswitch = n_out + 1, or 0.
+size_t lux_fhe_keyswitch_out_words(uint32_t n_out);
+
+// Returns the current FHE ABI revision so callers can refuse to load a
+// plugin compiled against an older bootstrap signature.
+uint32_t lux_fhe_abi_revision(void);
 
 // =============================================================================
 // ZK Primitives: Field Elements and High-Level Operations

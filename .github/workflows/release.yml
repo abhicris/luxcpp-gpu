@@ -70,32 +70,76 @@ jobs:
           path: lux-gpu-*.tar.gz
 
   # ===========================================================================
-  # macOS arm64 (Apple Silicon)
+  # macOS arm64 (Apple Silicon) — full stack: core + Metal + WebGPU plugins,
+  # all unit tests, packaged for downstream consumers.
   # ===========================================================================
   build-macos-arm64:
     runs-on: macos-14
     steps:
+      # gpu/ is THIS repo (luxfi/gpu). The CMake build at gpu/CMakeLists.txt
+      # auto-detects the Metal + WebGPU plugins when sibling repos
+      # luxfi/metal and luxfi/webgpu are checked out at ../metal and
+      # ../webgpu (see add_subdirectory at gpu/CMakeLists.txt line ~254).
       - uses: actions/checkout@v4
+        with:
+          path: gpu
+
+      - uses: actions/checkout@v4
+        with:
+          repository: luxfi/metal
+          path: metal
+          # Same release tag if present; otherwise main. The Metal plugin
+          # follows the same release cadence as the core.
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: luxfi/webgpu
+          path: webgpu
+          ref: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
 
       - name: Install dependencies
-        run: brew install cmake ninja
+        run: brew install cmake ninja pkg-config
 
       - name: Configure
+        # LUX_GPU_METAL_BACKEND/LUX_GPU_DAWN_BACKEND are auto-ON when
+        # sibling dirs are present. Tests are ON so ctest runs the full
+        # 18-target suite; benchmarks are OFF to keep release artifacts
+        # focused on the runtime payload.
         run: |
-          cmake -B build -G Ninja \
+          cmake -B build -S gpu -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DBUILD_SHARED_LIBS=ON \
-            -DLUX_GPU_BUILD_TESTS=OFF \
+            -DLUX_GPU_BUILD_TESTS=ON \
             -DLUX_GPU_BUILD_BENCHMARKS=OFF \
             -DLUX_GPU_CPU_BACKEND=ON \
+            -DLUX_GPU_METAL_BACKEND=ON \
+            -DLUX_GPU_DAWN_BACKEND=ON \
             -DCMAKE_INSTALL_PREFIX=dist
 
-      - name: Build
+      - name: Build (core + Metal + WebGPU plugins)
         run: cmake --build build --config Release
+
+      - name: Run ctest
+        # 18-target suite. Plugins are picked up from build/metal_backend
+        # and build/webgpu_backend; LUX_GPU_BACKEND_PATH is set by
+        # CMake's add_test ENVIRONMENT property (gpu/CMakeLists.txt
+        # line ~408). Failing tests fail the release.
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install
         run: cmake --install build
+
+      # Stage the plugin .dylibs that live outside the install prefix
+      # (luxfi/metal and luxfi/webgpu install themselves at their own
+      # prefix; we copy them into the lux-gpu install lib/ here so the
+      # tarball is self-contained).
+      - name: Stage plugin .dylibs
+        run: |
+          mkdir -p dist/lib
+          cp build/metal_backend/libluxgpu_backend_metal.dylib dist/lib/ || true
+          cp build/webgpu_backend/libluxgpu_backend_webgpu.dylib dist/lib/ || true
 
       - name: Get version
         id: version
@@ -107,6 +151,14 @@ jobs:
           fi
 
       - name: Package
+        # Tarball contents (must match the section in CONTRIBUTING.md):
+        #   lib/libluxgpu.dylib                      — core (versioned)
+        #   lib/libluxgpu_backend_metal.dylib        — Metal plugin
+        #   lib/libluxgpu_backend_webgpu.dylib       — WebGPU plugin
+        #   lib/pkgconfig/luxgpu.pc                  — pkg-config
+        #   lib/cmake/luxgpu/                        — CMake config
+        #   include/lux/gpu.h                        — public C API
+        #   include/lux/gpu/{backend_plugin,crypto,kernel_loader}.h
         run: |
           VERSION=${{ steps.version.outputs.version }}
           cd dist
