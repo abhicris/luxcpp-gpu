@@ -4,9 +4,9 @@ libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: lux-gpu
-Description: Lux GPU - Unified GPU acceleration (Metal/CUDA/Dawn/CPU)
+Description: Lux GPU - Unified GPU acceleration substrate (Metal/CUDA/Dawn/CPU)
 URL: https://github.com/luxfi/luxcpp
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lluxgpu
+Libs: -L${libdir} @LUX_GPU_PC_LIBS@
 Libs.private: @LUX_GPU_PC_PRIVATE_LIBS@
 Cflags: -I${includedir}

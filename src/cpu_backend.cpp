@@ -1492,6 +1492,47 @@ static LuxBackendError cpu_op_bn254_mul(LuxBackendContext*,
 }
 
 // =============================================================================
+// BN254 multi-pairing (EIP-197) — delegates to canonical c-abi.
+//
+// The luxcpp/crypto/bn254 c-abi already implements the EIP-197 input
+// decoding + on-curve / subgroup checks + final exp. Mirroring it here
+// would just duplicate (and risk byte-drift from) the canonical body. The
+// c-abi returns 32-byte big-endian uint256 (0 or 1).
+// =============================================================================
+
+extern "C" int bn254_pairing(const uint8_t* pairs, size_t n_pairs, uint8_t out[32]);
+
+static LuxBackendError cpu_op_bn254_pairing(LuxBackendContext*,
+                                             const void* pairs, uint8_t out_result[32], size_t n) {
+    if (!out_result) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (n > 0 && !pairs) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    const int rc = ::bn254_pairing(static_cast<const uint8_t*>(pairs), n, out_result);
+    return (rc == 0) ? LUX_BACKEND_OK : LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+}
+
+// =============================================================================
+// MODEXP (EVM 0x05 / EIP-198) — delegates to canonical c-abi.
+//
+// Same rationale as BN254 pairing: the canonical luxcpp/crypto/modexp c-abi
+// is the single source of truth for the modular-exp body.
+// =============================================================================
+
+extern "C" int modexp(const uint8_t* base, size_t base_len,
+                      const uint8_t* exp,  size_t exp_len,
+                      const uint8_t* mod,  size_t mod_len,
+                      uint8_t* out);
+
+static LuxBackendError cpu_op_modexp(LuxBackendContext*,
+                                      const uint8_t* base, size_t base_len,
+                                      const uint8_t* exp,  size_t exp_len,
+                                      const uint8_t* mod,  size_t mod_len,
+                                      uint8_t* out) {
+    if (mod_len > 0 && !out) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    const int rc = ::modexp(base, base_len, exp, exp_len, mod, mod_len, out);
+    return (rc == 0) ? LUX_BACKEND_OK : LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+}
+
+// =============================================================================
 // KZG Operations
 // =============================================================================
 
@@ -2433,6 +2474,10 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     // BN254
     .op_bn254_add = cpu_op_bn254_add,
     .op_bn254_mul = cpu_op_bn254_mul,
+    .op_bn254_pairing = cpu_op_bn254_pairing,
+
+    // MODEXP (EVM 0x05) — canonical CPU c-abi (luxcpp/crypto/modexp).
+    .op_modexp = cpu_op_modexp,
 
     // MSM
     .op_msm = cpu_op_msm,

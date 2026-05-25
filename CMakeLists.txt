@@ -23,7 +23,7 @@ cmake_minimum_required(VERSION 3.20)
 project(lux-gpu-core
     VERSION 0.2.0
     DESCRIPTION "Lightweight GPU acceleration core with plugin architecture"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 set(CMAKE_CXX_STANDARD 17)
@@ -83,13 +83,52 @@ option(LUX_GPU_DAWN_BACKEND "Build Dawn/WebGPU backend plugin" OFF)
 option(LUX_GPU_LINK_CRYPTO "Link luxcpp/crypto static libs for PQ/Schnorr batch ops" ON)
 option(LUX_GPU_LINK_BLST   "Link blst for the canonical BLS12-381 pairing surface" ON)
 
+# HQC (NIST PQC Round-4 selected code-based KEM). When ON the canonical
+# PQClean HQC reference under luxfi/crypto/hqc/pqclean/ is compiled into
+# the GPU library as the byte-equal CPU oracle. Default ON because every
+# Lux node needs HQC for the family-disjoint KEM surface; can be turned
+# off for minimal builds (header-only consumers).
+option(LUX_GPU_HQC_KERNELS "Build HQC GPU kernels (CPU oracle from PQClean)" ON)
+
+# Path to the PQClean HQC source tree. The canonical location is
+# luxfi/crypto/hqc/pqclean/. Resolution order:
+#   1. -DLUX_HQC_PQCLEAN_DIR=/path (explicit override)
+#   2. ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/hqc/pqclean (sibling layout)
+#   3. ../../lux/crypto/hqc/pqclean (when mlx is a symlinked sibling)
+#   4. Disabled with a warning if none of the above resolves.
+if(LUX_GPU_HQC_KERNELS)
+    if(NOT DEFINED LUX_HQC_PQCLEAN_DIR)
+        set(_hqc_candidates
+            ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/hqc/pqclean
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../lux/crypto/hqc/pqclean
+        )
+        foreach(_cand ${_hqc_candidates})
+            get_filename_component(_cand_abs ${_cand} REALPATH)
+            if(EXISTS ${_cand_abs}/common/fips202.c)
+                set(LUX_HQC_PQCLEAN_DIR ${_cand_abs})
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT DEFINED LUX_HQC_PQCLEAN_DIR OR NOT EXISTS ${LUX_HQC_PQCLEAN_DIR}/common/fips202.c)
+        set(LUX_GPU_HQC_KERNELS OFF)
+        message(WARNING "LUX_GPU_HQC_KERNELS: disabled (no fips202.c at ${LUX_HQC_PQCLEAN_DIR}/common/). Override with -DLUX_HQC_PQCLEAN_DIR=/abs/path.")
+    else()
+        message(STATUS "LUX_GPU_HQC_KERNELS: enabled (PQClean source at ${LUX_HQC_PQCLEAN_DIR})")
+    endif()
+endif()
+
 # Auto-detect crypto build dir (sibling layout: ../crypto/build). Caller can
 # override with -DLUX_CRYPTO_BUILD_DIR=/path/to/crypto/build.
 if(LUX_GPU_LINK_CRYPTO)
     if(NOT DEFINED LUX_CRYPTO_BUILD_DIR)
         set(LUX_CRYPTO_BUILD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/build)
     endif()
-    set(_lux_crypto_algos ed25519 sr25519 mldsa mlkem slhdsa blake3)
+    # bn254 + modexp added 2026-05-25 to back lux_bn254_pairing + lux_modexp
+    # public C API (LUX_GPU_BACKEND_ABI_VERSION 6). Slots dispatch to vtbl
+    # if backend specializes; otherwise public API falls back to canonical
+    # CPU via the c-abi here.
+    set(_lux_crypto_algos ed25519 sr25519 mldsa mlkem slhdsa blake3 bn254 modexp)
     set(LUX_CRYPTO_LIBS)
     set(_lux_crypto_missing FALSE)
     foreach(algo ${_lux_crypto_algos})
@@ -180,6 +219,177 @@ if(LUX_GPU_LINK_BLST)
     )
 endif()
 
+# =============================================================================
+# HQC PQClean reference object libraries.
+#
+# Each parameter set is its own translation-unit triplet because the
+# PQClean reference uses #define macros (PARAM_N, PARAM_K, etc.) that
+# differ between modes. We compile each mode into its own OBJECT
+# library with the per-mode include path, then bundle them all into
+# the canonical hqc_pqclean static library.
+#
+# All three modes coexist in one Go binary because PQClean namespaces
+# every exported function (PQCLEAN_HQC{128,192,256}_CLEAN_*). Internal
+# helpers are static and per-TU so they don't collide either.
+# =============================================================================
+
+if(LUX_GPU_HQC_KERNELS)
+    # Shared SHAKE/Keccak implementation. PQClean's fips202.c is
+    # unnamespaced (the symbols are shake256_inc_*, etc.) but it is
+    # compiled once and linked against all three mode sets.
+    add_library(luxgpu_hqc_fips202 OBJECT
+        ${LUX_HQC_PQCLEAN_DIR}/common/fips202.c
+    )
+    target_include_directories(luxgpu_hqc_fips202 PRIVATE
+        ${LUX_HQC_PQCLEAN_DIR}/common
+    )
+    set_target_properties(luxgpu_hqc_fips202 PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_STANDARD 99
+    )
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        # PQClean code is reference-quality but triggers our maximum
+        # warnings (shadowing, sign-conversion). Silence those for the
+        # PQClean TUs only — we don't own the source.
+        target_compile_options(luxgpu_hqc_fips202 PRIVATE
+            -Wno-shadow -Wno-conversion -Wno-sign-conversion
+            -Wno-unused-function -Wno-unused-variable
+            -Wno-unused-parameter
+        )
+    endif()
+
+    # Per-mode object libraries. Each consumes its own clean/ tree.
+    foreach(mode 128 192 256)
+        file(GLOB _hqc_${mode}_srcs
+            ${LUX_HQC_PQCLEAN_DIR}/hqc-${mode}/clean/*.c
+        )
+        add_library(luxgpu_hqc_${mode} OBJECT ${_hqc_${mode}_srcs})
+        target_include_directories(luxgpu_hqc_${mode} PRIVATE
+            ${LUX_HQC_PQCLEAN_DIR}/hqc-${mode}/clean
+            ${LUX_HQC_PQCLEAN_DIR}/common
+        )
+        set_target_properties(luxgpu_hqc_${mode} PROPERTIES
+            POSITION_INDEPENDENT_CODE ON
+            C_STANDARD 99
+        )
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+            target_compile_options(luxgpu_hqc_${mode} PRIVATE
+                -Wno-shadow -Wno-conversion -Wno-sign-conversion
+                -Wno-unused-function -Wno-unused-variable
+                -Wno-unused-parameter -Wno-missing-field-initializers
+            )
+        endif()
+    endforeach()
+
+    # The HQC kernel TUs themselves (Lux-owned). These compile against
+    # only the lux/gpu/hqc.h public API and the hqc_pqclean_bridge.h
+    # forward decls — no PQClean header leakage.
+    #
+    # NOTE: hqc_seed_rng.c provides lux_hqc_randombytes (the TLS
+    # buffer reader), but NOT the unscoped `randombytes` symbol that
+    # PQClean calls. The unscoped symbol is supplied by the
+    # luxgpu_hqc_standalone_rng static library, which is a separate
+    # link unit so that Go bindings (luxfi/crypto/hqc with its own
+    # randombytes_shim.c) can omit it cleanly.
+    set(LUX_HQC_KERNEL_SOURCES
+        src/hqc_seed_rng.c
+        src/hqc_gf2_polymul.cpp
+        src/hqc_reed_solomon.cpp
+        src/hqc_reed_muller.cpp
+        src/hqc_host.cpp
+    )
+    add_library(luxgpu_hqc_kernels OBJECT ${LUX_HQC_KERNEL_SOURCES})
+    target_include_directories(luxgpu_hqc_kernels PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    set_target_properties(luxgpu_hqc_kernels PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_STANDARD 99
+        CXX_STANDARD 17
+    )
+
+    # Standalone `randombytes` shim. Only test binaries / command-
+    # line tools link this; Go bindings provide their own strong
+    # definition and omit this static library at link time.
+    add_library(luxgpu_hqc_standalone_rng STATIC
+        src/hqc_standalone_randombytes.c
+    )
+    set_target_properties(luxgpu_hqc_standalone_rng PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        C_STANDARD 99
+        OUTPUT_NAME "luxgpu_hqc_standalone_rng"
+    )
+
+    # Final static library that bundles every HQC object together.
+    # This is the artefact the GPU core + accel bindings link against.
+    # Does NOT include the standalone randombytes shim (which is in a
+    # separate lib above).
+    add_library(luxgpu_hqc STATIC
+        $<TARGET_OBJECTS:luxgpu_hqc_kernels>
+        $<TARGET_OBJECTS:luxgpu_hqc_fips202>
+        $<TARGET_OBJECTS:luxgpu_hqc_128>
+        $<TARGET_OBJECTS:luxgpu_hqc_192>
+        $<TARGET_OBJECTS:luxgpu_hqc_256>
+    )
+    target_include_directories(luxgpu_hqc PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    set_target_properties(luxgpu_hqc PROPERTIES
+        OUTPUT_NAME "luxgpu_hqc"
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    # OpenMP for the batch loops.
+    if(LUX_GPU_CPU_USE_OPENMP)
+        find_package(OpenMP)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(luxgpu_hqc_kernels PRIVATE OpenMP::OpenMP_CXX)
+            target_link_libraries(luxgpu_hqc PUBLIC OpenMP::OpenMP_CXX)
+        endif()
+    endif()
+endif()
+
+# =============================================================================
+# ML-DSA / Dilithium (FIPS 204) and SLH-DSA / Magnetar (FIPS 205) host wrappers.
+#
+# Same pattern as luxgpu_bls12_381_host: a single static library that every
+# backend (CPU, Metal, CUDA) links against. The cpp translation units use
+# libdispatch on Apple and std::thread on Linux to parallelize across the
+# batch dimension. Per-element work invokes lux_crypto_mldsa / lux_crypto_slhdsa
+# (the PQClean reference wrappers), which the caller must link.
+#
+# Decomplection: parallelism (here) is decoupled from primitive evaluation
+# (in luxcpp/crypto). When a Metal/CUDA kernel substrate lands at
+# luxcpp/crypto/{mldsa,slhdsa}/gpu/<backend>/ this library becomes the CPU
+# correctness oracle and floor.
+add_library(luxgpu_dilithium_host STATIC src/dilithium_host.cpp)
+target_include_directories(luxgpu_dilithium_host
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+set_target_properties(luxgpu_dilithium_host PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME "luxgpu_dilithium_host"
+)
+
+add_library(luxgpu_slhdsa_host STATIC src/slhdsa_sign_host.cpp)
+target_include_directories(luxgpu_slhdsa_host
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+set_target_properties(luxgpu_slhdsa_host PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME "luxgpu_slhdsa_host"
+)
+
 # Static library (for embedding in Go/Rust)
 add_library(luxgpu_core_static STATIC ${CORE_SOURCES})
 
@@ -240,6 +450,16 @@ endif()
 if(LUX_GPU_LINK_BLST)
     target_link_libraries(luxgpu_core PRIVATE luxgpu_bls12_381_host)
     target_link_libraries(luxgpu_core_static PUBLIC luxgpu_bls12_381_host)
+endif()
+
+# Link HQC kernels. The static library is PUBLIC so downstream
+# consumers (luxfi/accel cgo bindings) reach the same TU through a
+# single entry point.
+if(LUX_GPU_HQC_KERNELS)
+    target_link_libraries(luxgpu_core PUBLIC luxgpu_hqc)
+    target_link_libraries(luxgpu_core_static PUBLIC luxgpu_hqc)
+    target_compile_definitions(luxgpu_core PUBLIC LUX_GPU_HQC_KERNELS=1)
+    target_compile_definitions(luxgpu_core_static PUBLIC LUX_GPU_HQC_KERNELS=1)
 endif()
 
 # OpenMP for CPU backend (optional)
@@ -319,6 +539,26 @@ if(LUX_GPU_BUILD_TESTS)
     add_executable(test_zk_ops test/test_zk_ops.cpp)
     target_link_libraries(test_zk_ops PRIVATE luxgpu_core)
     add_test(NAME test_zk_ops COMMAND test_zk_ops)
+
+    # HQC kernel tests — exercises params query, low-level kernels
+    # (GF(2)^N polymul, Reed-Solomon / Reed-Muller decode), batch
+    # keypair / encaps / decaps round-trip, determinism, and implicit
+    # rejection across all three NIST parameter sets.
+    # Test links directly against libluxgpu_hqc to avoid pulling in
+    # the full GPU core (which has unrelated link dependencies like
+    # blake3); the HQC surface is self-contained and the GPU core
+    # only re-exports it for plugin clients.
+    if(LUX_GPU_HQC_KERNELS)
+        add_executable(test_hqc test/test_hqc.cpp)
+        # Order matters: standalone RNG must come first so its
+        # `randombytes` is in the link line before PQClean references
+        # it.
+        target_link_libraries(test_hqc PRIVATE
+            luxgpu_hqc_standalone_rng
+            luxgpu_hqc
+        )
+        add_test(NAME test_hqc COMMAND test_hqc)
+    endif()
 
     # Comprehensive coverage test (covers all previously untested APIs)
     add_executable(test_coverage_complete test/test_coverage_complete.cpp)
@@ -527,9 +767,34 @@ else()
     set(LUX_GPU_PC_PRIVATE_LIBS "-ldl")
 endif()
 
+# Compose the Libs: line from the targets that were actually built.
+# Consumers that use `pkg-config --libs lux-gpu` get every library the
+# install ships, in link order (-lluxgpu_core first, optional add-ons
+# after). The Go cgo bindings rely on this so they can drop hard-coded
+# library lists in favour of a single `pkg-config: lux-gpu` directive.
+set(LUX_GPU_PC_LIBS "-lluxgpu")
+if(TARGET luxgpu_hqc)
+    set(LUX_GPU_PC_LIBS "${LUX_GPU_PC_LIBS} -lluxgpu_hqc")
+endif()
+if(TARGET luxgpu_hqc_standalone_rng)
+    set(LUX_GPU_PC_LIBS "${LUX_GPU_PC_LIBS} -lluxgpu_hqc_standalone_rng")
+endif()
+if(TARGET luxgpu_dilithium_host)
+    set(LUX_GPU_PC_LIBS "${LUX_GPU_PC_LIBS} -lluxgpu_dilithium_host")
+endif()
+if(TARGET luxgpu_slhdsa_host)
+    set(LUX_GPU_PC_LIBS "${LUX_GPU_PC_LIBS} -lluxgpu_slhdsa_host")
+endif()
+if(TARGET luxgpu_bls12_381_host)
+    set(LUX_GPU_PC_LIBS "${LUX_GPU_PC_LIBS} -lluxgpu_bls12_381_host")
+endif()
+
+# Emit the .pc as `lux-gpu.pc` so callers can `pkg-config lux-gpu` —
+# matching the package Name. The legacy `luxgpu.pc` filename is kept
+# as a symlink on POSIX installs (handled below in the install block).
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lux-gpu.pc.in
-    ${CMAKE_CURRENT_BINARY_DIR}/luxgpu.pc
+    ${CMAKE_CURRENT_BINARY_DIR}/lux-gpu.pc
     @ONLY
 )
 
@@ -540,6 +805,15 @@ configure_file(
 set(_lux_install_targets luxgpu_core luxgpu_core_static)
 if(TARGET luxgpu_bls12_381_host)
     list(APPEND _lux_install_targets luxgpu_bls12_381_host)
+endif()
+if(TARGET luxgpu_hqc)
+    list(APPEND _lux_install_targets luxgpu_hqc)
+endif()
+if(TARGET luxgpu_dilithium_host)
+    list(APPEND _lux_install_targets luxgpu_dilithium_host)
+endif()
+if(TARGET luxgpu_slhdsa_host)
+    list(APPEND _lux_install_targets luxgpu_slhdsa_host)
 endif()
 
 install(TARGETS ${_lux_install_targets}
@@ -554,10 +828,19 @@ install(DIRECTORY include/lux
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-# pkg-config
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/luxgpu.pc
+# pkg-config — install the canonical `lux-gpu.pc` and a legacy
+# `luxgpu.pc` symlink (for callers still using the older name).
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lux-gpu.pc
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
+if(NOT WIN32)
+    install(CODE "
+        execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink
+            lux-gpu.pc
+            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/luxgpu.pc\"
+        )
+    ")
+endif()
 
 # CMake exports
 install(EXPORT luxgpu-targets

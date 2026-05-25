@@ -30,7 +30,12 @@ extern "C" {
 // ABI v5: FHE ops take explicit base_log; k=0 and degenerate gadgets are
 // rejected with INVALID_ARGUMENT. CUDA/WGSL bootstrap+blind_rotate now run the
 // canonical CPU PBS body via cpu_fhe_helpers.hpp (no more rotation-only fakes).
-#define LUX_GPU_BACKEND_ABI_VERSION 5
+//
+// ABI v6: adds op_bn254_pairing + op_modexp. Slots may be NULL — the public
+// lux_bn254_pairing / lux_modexp helpers in gpu_core.cpp fall back to the
+// canonical CPU pairing / modexp implementation when the backend hasn't
+// specialized the slot. Out-of-tree plugins must rebuild against this header.
+#define LUX_GPU_BACKEND_ABI_VERSION 6
 
 // =============================================================================
 // Forward declarations (opaque handles)
@@ -212,6 +217,23 @@ typedef struct lux_gpu_backend_vtbl {
     LuxBackendError (*op_bn254_mul)(
         LuxBackendContext* ctx,
         const void* points, const void* scalars, void* out, size_t n, bool is_g2
+    );
+    // BN254 multi-pairing (EIP-197). pairs: n × 192 B; out_result: 32 B
+    // (big-endian uint256 of 0 or 1, EVM precompile convention).
+    // May be NULL — public API falls back to canonical CPU pairing.
+    LuxBackendError (*op_bn254_pairing)(
+        LuxBackendContext* ctx,
+        const void* pairs, uint8_t out_result[32], size_t n
+    );
+
+    // -------- Crypto: Big-integer modexp (EVM 0x05) --------
+    // May be NULL — public API falls back to canonical CPU modexp.
+    LuxBackendError (*op_modexp)(
+        LuxBackendContext* ctx,
+        const uint8_t* base, size_t base_len,
+        const uint8_t* exp,  size_t exp_len,
+        const uint8_t* mod,  size_t mod_len,
+        uint8_t*       out
     );
 
     // -------- Crypto: MSM (curve_type is LuxCurve from <lux/gpu.h>) --------

@@ -379,6 +379,41 @@ LuxError lux_bn254_mul(LuxGPU* gpu,
                        const void* points, const void* scalars, void* out,
                        size_t count, bool is_g2);
 
+// BN254 multi-pairing (EIP-197 / EVM 0x08 BN256_PAIRING).
+//
+// Input layout matches the EVM precompile convention:
+//   pairs[i]   = (G1, G2) pair packed as 192 bytes:
+//                G1.x | G1.y         — 64 B big-endian Fp
+//                G2.x.imag|G2.x.real |
+//                G2.y.imag|G2.y.real — 128 B big-endian Fp2 (EIP-197 order)
+// out          = 32 B (big-endian) — `prod(e(G1_i, G2_i)) == 1` encoded as
+//                uint256 of 0 or 1 (matches EVM precompile output).
+//
+// Backends that don't implement BN254 pairing (currently every GPU
+// plugin) MUST set op_bn254_pairing = NULL; the public API falls back
+// to the canonical CPU pairing in that case so callers always get a
+// correct answer.
+LuxError lux_bn254_pairing(LuxGPU* gpu,
+                           const void* pairs,         // 192 B per pair
+                           uint8_t out_result[32],    // 32 B uint256 (0/1)
+                           size_t count);             // number of pairs
+
+// =============================================================================
+// Crypto Operations: Modular Exponentiation (EVM 0x05 MODEXP, EIP-2565)
+// =============================================================================
+//
+// Big-integer modular exponentiation as used by the EVM MODEXP precompile.
+// All three operands are big-endian byte strings of independent length;
+// the result has length mod_len (same as mod). Wraps the canonical CPU
+// modexp in luxcpp/crypto/modexp; GPU backends with a Karatsuba/Montgomery
+// path set op_modexp and dispatch there for large mod_len.
+
+LuxError lux_modexp(LuxGPU* gpu,
+                    const uint8_t* base, size_t base_len,
+                    const uint8_t* exp,  size_t exp_len,
+                    const uint8_t* mod,  size_t mod_len,
+                    uint8_t*       out);   // mod_len bytes
+
 // =============================================================================
 // Crypto Operations: KZG Polynomial Commitments
 // =============================================================================

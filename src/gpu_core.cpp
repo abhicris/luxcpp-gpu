@@ -1919,6 +1919,51 @@ LuxError lux_bn254_mul(LuxGPU* gpu, const void* points, const void* scalars, voi
 }
 
 // =============================================================================
+// BN254 pairing + MODEXP — public C API
+//
+// Both ops route through the vtbl when the backend specializes the slot.
+// When the slot is NULL (every plugin today), the public API falls back to
+// the canonical CPU c-abi (lux_crypto bn254/modexp) so callers always get a
+// correct, consensus-safe answer. This was added in ABI v6 alongside the
+// cevm precompile wrappers at addresses 0x05 (MODEXP) and 0x08 (BN256_PAIRING).
+// =============================================================================
+
+// Forward decls for the canonical c-abi (libbn254.a + libmodexp.a, linked via
+// LUX_GPU_LINK_CRYPTO). Symbols are stable extern "C".
+extern "C" int bn254_pairing(const uint8_t* pairs, size_t n_pairs, uint8_t out[32]);
+extern "C" int modexp(const uint8_t* base, size_t base_len,
+                      const uint8_t* exp,  size_t exp_len,
+                      const uint8_t* mod,  size_t mod_len,
+                      uint8_t* out);
+
+LuxError lux_bn254_pairing(LuxGPU* gpu, const void* pairs, uint8_t out_result[32], size_t count) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!out_result) return LUX_ERROR_INVALID_ARGUMENT;
+    if (count > 0 && !pairs) return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu->vtbl->op_bn254_pairing) {
+        return translate_backend_error(gpu->vtbl->op_bn254_pairing(gpu->ctx, pairs, out_result, count));
+    }
+    // CPU fallback via canonical c-abi.
+    const int rc = ::bn254_pairing(static_cast<const uint8_t*>(pairs), count, out_result);
+    return (rc == 0) ? LUX_OK : LUX_ERROR_INVALID_ARGUMENT;
+}
+
+LuxError lux_modexp(LuxGPU* gpu,
+                    const uint8_t* base, size_t base_len,
+                    const uint8_t* exp,  size_t exp_len,
+                    const uint8_t* mod,  size_t mod_len,
+                    uint8_t* out) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (mod_len > 0 && !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu->vtbl->op_modexp) {
+        return translate_backend_error(gpu->vtbl->op_modexp(gpu->ctx,
+            base, base_len, exp, exp_len, mod, mod_len, out));
+    }
+    const int rc = ::modexp(base, base_len, exp, exp_len, mod, mod_len, out);
+    return (rc == 0) ? LUX_OK : LUX_ERROR_INVALID_ARGUMENT;
+}
+
+// =============================================================================
 // Crypto: KZG Polynomial Commitments
 // =============================================================================
 
