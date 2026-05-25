@@ -433,18 +433,23 @@ void test_commitment(LuxGPU* gpu) {
 void test_edge_cases(LuxGPU* gpu) {
     printf("\n=== Edge Case Tests ===\n");
 
-    // Test: Large field elements
-    TEST("Hash of maximum field elements");
+    // Test: Out-of-field-range inputs are rejected (soundness gate).
+    // Poseidon2 over Fr requires inputs in [0, r). The dispatcher's CPU
+    // backend rejects values ≥ r with INVALID_ARGUMENT — silently
+    // reducing them via the Montgomery layer would let an attacker
+    // collide H(x) == H(x + r) and break merkle / nullifier soundness.
+    TEST("Out-of-field input is rejected");
     {
         LuxFr256 max_val = make_fr(UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX);
         LuxFr256 out;
 
         LuxError err = lux_gpu_poseidon2(gpu, &out, &max_val, &max_val, 1);
-        CHECK(err == LUX_OK && is_nonzero(out), "Should handle max values");
+        CHECK(err == LUX_ERROR_INVALID_ARGUMENT, "Should reject value ≥ r");
     }
 
-    // Test: Alternating bits pattern
-    TEST("Hash of alternating bit patterns");
+    // Test: Alternating bits pattern (also out-of-field since high
+    // limb 0xAAAA…ULL puts the value above r). Same rejection contract.
+    TEST("Alternating bit pattern is rejected (≥ r)");
     {
         LuxFr256 pattern1 = make_fr(0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL,
                                     0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL);
@@ -453,7 +458,25 @@ void test_edge_cases(LuxGPU* gpu) {
         LuxFr256 out;
 
         LuxError err = lux_gpu_poseidon2(gpu, &out, &pattern1, &pattern2, 1);
-        CHECK(err == LUX_OK && is_nonzero(out), "Should handle alternating patterns");
+        CHECK(err == LUX_ERROR_INVALID_ARGUMENT, "Should reject value ≥ r");
+    }
+
+    // Test: In-field large values produce a non-zero hash. Picks the
+    // largest 4-limb word that's still below FR_MODULUS — proves the
+    // full code path runs when inputs satisfy the soundness gate.
+    TEST("Hash of large in-field elements is non-zero");
+    {
+        // FR_MODULUS top limb is 0x30644e72e131a029 — anything strictly
+        // less is safe. 0x30644e72e131a028 in the top limb (low 3 limbs
+        // arbitrary) sits cleanly inside the field.
+        LuxFr256 in1 = make_fr(0xffffffffffffffffULL, 0xffffffffffffffffULL,
+                               0xffffffffffffffffULL, 0x30644e72e131a028ULL);
+        LuxFr256 in2 = make_fr(0xdeadbeefcafebabeULL, 0x0123456789abcdefULL,
+                               0xfedcba9876543210ULL, 0x30644e72e131a028ULL);
+        LuxFr256 out;
+
+        LuxError err = lux_gpu_poseidon2(gpu, &out, &in1, &in2, 1);
+        CHECK(err == LUX_OK && is_nonzero(out), "Should hash large in-field values");
     }
 
     // Test: Power of 2 leaf counts for Merkle

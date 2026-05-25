@@ -701,11 +701,21 @@ if(LUX_GPU_BUILD_TESTS)
         )
     else()
         # CPU-only build: still run round-trips against the CPU backend.
+        # test_round_trips declares lux_gpu_backend_init as a weak symbol
+        # so the binary works whether or not a GPU plugin is statically
+        # linked. macOS's ld doesn't honour the weak attribute on
+        # ordinary executables — needs explicit dynamic_lookup so the
+        # symbol stays unresolved at link time and is queried at
+        # runtime (yielding NULL when no plugin is present).
         add_executable(test_round_trips test/test_round_trips.cpp)
         target_link_libraries(test_round_trips PRIVATE
             luxgpu_core_static
             ${LUX_ROUND_TRIP_EXTRA_LIBS}
         )
+        if(APPLE)
+            target_link_options(test_round_trips PRIVATE
+                "LINKER:-undefined,dynamic_lookup")
+        endif()
         target_include_directories(test_round_trips PRIVATE include src)
         add_test(NAME test_round_trips COMMAND test_round_trips)
     endif()
@@ -720,6 +730,11 @@ if(LUX_GPU_BUILD_TESTS)
         luxgpu_core_static
         ${LUX_ROUND_TRIP_EXTRA_LIBS}
     )
+    # Same weak-symbol dance as test_round_trips (see comment above).
+    if(APPLE)
+        target_link_options(test_threshold_roundtrip PRIVATE
+            "LINKER:-undefined,dynamic_lookup")
+    endif()
     target_include_directories(test_threshold_roundtrip PRIVATE include src)
     add_test(NAME test_threshold_roundtrip COMMAND test_threshold_roundtrip)
 
