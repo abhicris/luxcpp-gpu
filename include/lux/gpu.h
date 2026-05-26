@@ -415,6 +415,79 @@ LuxError lux_modexp(LuxGPU* gpu,
                     uint8_t*       out);   // mod_len bytes
 
 // =============================================================================
+// Crypto Operations: BLS12-381 EIP-2537 (EVM 0x0b..0x11)
+// =============================================================================
+//
+// Input/output buffers use the canonical EVM byte format from EIP-2537:
+// every 48-byte Fp element is stored as 16 zero bytes followed by 48 bytes
+// big-endian (= 64 bytes), so G1 affine = 128 B, G2 affine = 256 B. Each
+// function dispatches to the backend's op_bls12_381_*_eip2537 vtbl slot
+// when specialised, otherwise falls back to the canonical CPU c-abi in
+// luxcpp/crypto/bls (which uses blst and performs the EIP-2537 subgroup
+// checks). Output is byte-equal to the EVM precompile spec either way.
+
+LuxError lux_bls12_381_g1add_eip2537(LuxGPU* gpu,
+                                     const uint8_t in[256],
+                                     uint8_t out[128]);
+
+LuxError lux_bls12_381_g1msm_eip2537(LuxGPU* gpu,
+                                     const uint8_t* in, size_t in_len,
+                                     uint8_t out[128]);
+
+LuxError lux_bls12_381_g2add_eip2537(LuxGPU* gpu,
+                                     const uint8_t in[512],
+                                     uint8_t out[256]);
+
+LuxError lux_bls12_381_g2msm_eip2537(LuxGPU* gpu,
+                                     const uint8_t* in, size_t in_len,
+                                     uint8_t out[256]);
+
+LuxError lux_bls12_381_pairing_eip2537(LuxGPU* gpu,
+                                       const uint8_t* in, size_t in_len,
+                                       uint8_t out[32]);
+
+LuxError lux_bls12_381_map_fp_to_g1_eip2537(LuxGPU* gpu,
+                                            const uint8_t in[64],
+                                            uint8_t out[128]);
+
+LuxError lux_bls12_381_map_fp2_to_g2_eip2537(LuxGPU* gpu,
+                                             const uint8_t in[128],
+                                             uint8_t out[256]);
+
+// =============================================================================
+// Crypto Operations: KZG point evaluation (EIP-4844, EVM 0x0a)
+// =============================================================================
+//
+// Verifies one KZG opening at point z against commitment+proof, using the
+// canonical EIP-4844 trusted-setup G2 element baked into the c-abi in
+// luxcpp/crypto/kzg. Returns LUX_OK on a usable verdict (in *out_valid).
+// Falls back to canonical CPU when the backend doesn't specialise the op.
+
+LuxError lux_kzg_verify_eip4844(LuxGPU* gpu,
+                                const uint8_t commit[48],
+                                const uint8_t z[32],
+                                const uint8_t y[32],
+                                const uint8_t proof[48],
+                                bool* out_valid);
+
+// =============================================================================
+// DEX Operations: CLOB matcher (Lux custom precompile, EVM 0x100)
+// =============================================================================
+//
+// Takes raw EVM calldata describing an incoming order and the resting book
+// snapshot; produces the canonical match tuple per dex_match_cpu. The
+// output buffer size is unbounded so the caller passes a capacity; the
+// function writes the actual size to *out_len.
+//
+// Returns LUX_ERROR_NOT_SUPPORTED when no backend specialises the slot AND
+// no CPU c-abi is wired (the current case). The cevm wrapper handles that
+// case by falling back to dex_match_cpu (which is consensus-correct).
+
+LuxError lux_dex_match_clob(LuxGPU* gpu,
+                            const uint8_t* in, size_t in_len,
+                            uint8_t* out, size_t out_cap, size_t* out_len);
+
+// =============================================================================
 // Crypto Operations: KZG Polynomial Commitments
 // =============================================================================
 

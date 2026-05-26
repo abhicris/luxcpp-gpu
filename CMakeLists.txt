@@ -125,9 +125,13 @@ if(LUX_GPU_LINK_CRYPTO)
         set(LUX_CRYPTO_BUILD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../crypto/build)
     endif()
     # bn254 + modexp added 2026-05-25 to back lux_bn254_pairing + lux_modexp
-    # public C API (LUX_GPU_BACKEND_ABI_VERSION 6). Slots dispatch to vtbl
-    # if backend specializes; otherwise public API falls back to canonical
-    # CPU via the c-abi here.
+    # public C API (LUX_GPU_BACKEND_ABI_VERSION 6). v7 ABI surface
+    # (BLS12-381 EIP-2537 + KZG EIP-4844 + DEX CLOB) does NOT delegate to
+    # any luxcpp/crypto c-abi today — those ops return NOT_SUPPORTED on
+    # the CPU backend, the cevm wrapper layer falls back to its own
+    # blst-backed baseline. When luxcpp/crypto/{bls,kzg}/c-abi grows
+    # built artefacts, add them here and the CPU ops in cpu_backend.cpp
+    # swap to delegate.
     set(_lux_crypto_algos ed25519 sr25519 mldsa mlkem slhdsa blake3 bn254 modexp)
     set(LUX_CRYPTO_LIBS)
     set(_lux_crypto_missing FALSE)

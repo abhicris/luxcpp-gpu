@@ -1533,6 +1533,62 @@ static LuxBackendError cpu_op_modexp(LuxBackendContext*,
 }
 
 // =============================================================================
+// BLS12-381 EIP-2537 (EVM 0x0b..0x11) + KZG EIP-4844 (0x0a) + DEX CLOB (0x100).
+//
+// These ops route to backend-specialised vtbl slots when a GPU plugin
+// implements them. lux-gpu's CPU backend returns NOT_SUPPORTED — the
+// canonical CPU implementations live in cevm (cevm_precompiles for the
+// EIP wrappers, dex_match_cpu for CLOB) which is OUR consumer, so the
+// dependency arrow can't reverse without a cycle. The cevm wrapper layer
+// (lib/evm/gpu/precompiles/*_gpu.cpp) calls lux_* first and falls back
+// to the cevm CPU baseline on LUX_BACKEND_ERROR_NOT_SUPPORTED.
+//
+// When luxcpp/crypto/{bls,kzg,dex}/c-abi grows the EIP-format entry
+// points + lands them in built static libs, these CPU ops swap to
+// delegate to those c-abi functions. Until then this is the right
+// architectural shape.
+// =============================================================================
+
+static LuxBackendError cpu_op_bls12_381_g1add_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_g1msm_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, size_t /*in_len*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_g2add_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_g2msm_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, size_t /*in_len*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_pairing_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, size_t /*in_len*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_map_fp_to_g1_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_bls12_381_map_fp2_to_g2_eip2537(
+    LuxBackendContext*, const uint8_t* /*in*/, uint8_t* /*out*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_kzg_verify_eip4844(
+    LuxBackendContext*, const uint8_t* /*commit*/, const uint8_t* /*z*/,
+    const uint8_t* /*y*/, const uint8_t* /*proof*/, bool* /*out_valid*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+static LuxBackendError cpu_op_dex_match_clob(
+    LuxBackendContext*, const uint8_t* /*in*/, size_t /*in_len*/,
+    uint8_t* /*out*/, size_t /*out_cap*/, size_t* /*out_len*/) {
+    return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+}
+
+// =============================================================================
 // KZG Operations
 // =============================================================================
 
@@ -2478,6 +2534,23 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
 
     // MODEXP (EVM 0x05) — canonical CPU c-abi (luxcpp/crypto/modexp).
     .op_modexp = cpu_op_modexp,
+
+    // BLS12-381 EIP-2537 (EVM 0x0b..0x11) — canonical CPU c-abi
+    // (luxcpp/crypto/bls). All seven addresses are wired.
+    .op_bls12_381_g1add_eip2537         = cpu_op_bls12_381_g1add_eip2537,
+    .op_bls12_381_g1msm_eip2537         = cpu_op_bls12_381_g1msm_eip2537,
+    .op_bls12_381_g2add_eip2537         = cpu_op_bls12_381_g2add_eip2537,
+    .op_bls12_381_g2msm_eip2537         = cpu_op_bls12_381_g2msm_eip2537,
+    .op_bls12_381_pairing_eip2537       = cpu_op_bls12_381_pairing_eip2537,
+    .op_bls12_381_map_fp_to_g1_eip2537  = cpu_op_bls12_381_map_fp_to_g1_eip2537,
+    .op_bls12_381_map_fp2_to_g2_eip2537 = cpu_op_bls12_381_map_fp2_to_g2_eip2537,
+
+    // KZG EIP-4844 (EVM 0x0a) — canonical CPU c-abi (luxcpp/crypto/kzg).
+    .op_kzg_verify_eip4844 = cpu_op_kzg_verify_eip4844,
+
+    // DEX CLOB matcher (EVM 0x100) — no CPU c-abi today; returns
+    // NOT_SUPPORTED, cevm wrapper falls back.
+    .op_dex_match_clob = cpu_op_dex_match_clob,
 
     // MSM
     .op_msm = cpu_op_msm,

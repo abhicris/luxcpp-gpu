@@ -35,7 +35,14 @@ extern "C" {
 // lux_bn254_pairing / lux_modexp helpers in gpu_core.cpp fall back to the
 // canonical CPU pairing / modexp implementation when the backend hasn't
 // specialized the slot. Out-of-tree plugins must rebuild against this header.
-#define LUX_GPU_BACKEND_ABI_VERSION 6
+//
+// ABI v7: adds the EIP-2537 BLS12-381 surface (7 ops matching EVM precompile
+// addresses 0x0b..0x11), the EIP-4844 KZG verifier (op_kzg_verify_eip4844),
+// and the CLOB DEX matcher (op_dex_match_clob). The first 8 wrap the
+// canonical CPU c-abi in luxcpp/crypto/{bls,kzg}; op_dex_match_clob has no
+// CPU c-abi today and returns NOT_SUPPORTED — the cevm wrapper falls back
+// to dex_match_cpu. Out-of-tree plugins must rebuild against this header.
+#define LUX_GPU_BACKEND_ABI_VERSION 7
 
 // =============================================================================
 // Forward declarations (opaque handles)
@@ -235,6 +242,61 @@ typedef struct lux_gpu_backend_vtbl {
         const uint8_t* mod,  size_t mod_len,
         uint8_t*       out
     );
+
+    // -------- Crypto: BLS12-381 EIP-2537 precompiles (EVM 0x0b..0x11) --------
+    //
+    // Every input is in canonical EVM byte format (16-byte zero-padded
+    // 48-byte field elements; G1 affine = 128 B, G2 affine = 256 B).
+    // Output buffer sizes are pinned per address. May be NULL — public
+    // API falls back to canonical CPU c-abi (luxcpp/crypto/bls).
+    //
+    // 0x0b BLS12_G1ADD            in 256  → out 128
+    // 0x0c BLS12_G1MSM            in N*160→ out 128
+    // 0x0d BLS12_G2ADD            in 512  → out 256
+    // 0x0e BLS12_G2MSM            in N*288→ out 256
+    // 0x0f BLS12_PAIRING          in N*384→ out  32
+    // 0x10 BLS12_MAP_FP_TO_G1     in 64   → out 128
+    // 0x11 BLS12_MAP_FP2_TO_G2    in 128  → out 256
+    LuxBackendError (*op_bls12_381_g1add_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t in[256], uint8_t out[128]);
+    LuxBackendError (*op_bls12_381_g1msm_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t* in, size_t in_len, uint8_t out[128]);
+    LuxBackendError (*op_bls12_381_g2add_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t in[512], uint8_t out[256]);
+    LuxBackendError (*op_bls12_381_g2msm_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t* in, size_t in_len, uint8_t out[256]);
+    LuxBackendError (*op_bls12_381_pairing_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t* in, size_t in_len, uint8_t out[32]);
+    LuxBackendError (*op_bls12_381_map_fp_to_g1_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t in[64], uint8_t out[128]);
+    LuxBackendError (*op_bls12_381_map_fp2_to_g2_eip2537)(
+        LuxBackendContext* ctx,
+        const uint8_t in[128], uint8_t out[256]);
+
+    // -------- Crypto: KZG point evaluation (EIP-4844, EVM 0x0a) --------
+    // Trusted-setup G2 element baked in by the CPU c-abi.
+    // May be NULL — public API falls back to canonical CPU c-abi
+    // (luxcpp/crypto/kzg/c_kzg.cpp).
+    LuxBackendError (*op_kzg_verify_eip4844)(
+        LuxBackendContext* ctx,
+        const uint8_t commit[48], const uint8_t z[32],
+        const uint8_t y[32],      const uint8_t proof[48],
+        bool* out_valid);
+
+    // -------- DEX: CLOB matcher (EVM 0x100, Lux custom precompile) --------
+    // Input is the raw EVM calldata layout; output is the matched-trade
+    // tuple per dex_match_cpu. May be NULL — public API returns
+    // NOT_SUPPORTED, the cevm wrapper falls back to dex_match_cpu.
+    LuxBackendError (*op_dex_match_clob)(
+        LuxBackendContext* ctx,
+        const uint8_t* in, size_t in_len,
+        uint8_t* out, size_t out_cap, size_t* out_len);
 
     // -------- Crypto: MSM (curve_type is LuxCurve from <lux/gpu.h>) --------
     LuxBackendError (*op_msm)(

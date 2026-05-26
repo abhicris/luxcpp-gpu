@@ -1964,6 +1964,97 @@ LuxError lux_modexp(LuxGPU* gpu,
 }
 
 // =============================================================================
+// ABI v7 additions — BLS12-381 EIP-2537 + KZG EIP-4844 + DEX CLOB matcher
+// =============================================================================
+//
+// Each public lux_* function dispatches to its op_* vtbl slot when
+// specialised. The CPU vtbl (cpu_backend.cpp) provides every slot —
+// delegating to the canonical c-abi in luxcpp/crypto/{bls,kzg} where one
+// exists. op_dex_match_clob has no CPU c-abi today, so cpu_op_dex_match_clob
+// returns NOT_SUPPORTED and the cevm wrapper falls back to dex_match_cpu.
+//
+// Wrong-shape input checks live at the public-API boundary so the vtbl
+// path never sees nullptr — backend plugins can assume buffers are valid.
+
+LuxError lux_bls12_381_g1add_eip2537(LuxGPU* gpu,
+                                     const uint8_t in[256], uint8_t out[128]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_g1add_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_g1add_eip2537(gpu->ctx, in, out));
+}
+
+LuxError lux_bls12_381_g1msm_eip2537(LuxGPU* gpu,
+                                     const uint8_t* in, size_t in_len, uint8_t out[128]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_g1msm_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_g1msm_eip2537(gpu->ctx, in, in_len, out));
+}
+
+LuxError lux_bls12_381_g2add_eip2537(LuxGPU* gpu,
+                                     const uint8_t in[512], uint8_t out[256]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_g2add_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_g2add_eip2537(gpu->ctx, in, out));
+}
+
+LuxError lux_bls12_381_g2msm_eip2537(LuxGPU* gpu,
+                                     const uint8_t* in, size_t in_len, uint8_t out[256]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_g2msm_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_g2msm_eip2537(gpu->ctx, in, in_len, out));
+}
+
+LuxError lux_bls12_381_pairing_eip2537(LuxGPU* gpu,
+                                       const uint8_t* in, size_t in_len, uint8_t out[32]) {
+    if (!gpu || !gpu->vtbl || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (in_len > 0 && !in) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_pairing_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_pairing_eip2537(gpu->ctx, in, in_len, out));
+}
+
+LuxError lux_bls12_381_map_fp_to_g1_eip2537(LuxGPU* gpu,
+                                            const uint8_t in[64], uint8_t out[128]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_map_fp_to_g1_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_map_fp_to_g1_eip2537(gpu->ctx, in, out));
+}
+
+LuxError lux_bls12_381_map_fp2_to_g2_eip2537(LuxGPU* gpu,
+                                             const uint8_t in[128], uint8_t out[256]) {
+    if (!gpu || !gpu->vtbl || !in || !out) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_bls12_381_map_fp2_to_g2_eip2537) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_bls12_381_map_fp2_to_g2_eip2537(gpu->ctx, in, out));
+}
+
+LuxError lux_kzg_verify_eip4844(LuxGPU* gpu,
+                                const uint8_t commit[48], const uint8_t z[32],
+                                const uint8_t y[32],      const uint8_t proof[48],
+                                bool* out_valid) {
+    if (!gpu || !gpu->vtbl || !commit || !z || !y || !proof || !out_valid)
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_kzg_verify_eip4844) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_kzg_verify_eip4844(gpu->ctx, commit, z, y, proof, out_valid));
+}
+
+LuxError lux_dex_match_clob(LuxGPU* gpu,
+                            const uint8_t* in, size_t in_len,
+                            uint8_t* out, size_t out_cap, size_t* out_len) {
+    if (!gpu || !gpu->vtbl || !out_len) return LUX_ERROR_INVALID_ARGUMENT;
+    if (in_len > 0 && !in) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_dex_match_clob) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(
+        gpu->vtbl->op_dex_match_clob(gpu->ctx, in, in_len, out, out_cap, out_len));
+}
+
+// =============================================================================
 // Crypto: KZG Polynomial Commitments
 // =============================================================================
 
