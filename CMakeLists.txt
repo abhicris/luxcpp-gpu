@@ -544,6 +544,15 @@ if(LUX_GPU_BUILD_TESTS)
     target_link_libraries(test_zk_ops PRIVATE luxgpu_core)
     add_test(NAME test_zk_ops COMMAND test_zk_ops)
 
+    # ABI v7 smoke: exercises the 9 EIP-2537 / EIP-4844 / DEX CLOB public
+    # API functions added at LUX_GPU_BACKEND_ABI_VERSION 7. Asserts vtbl
+    # dispatch + NOT_SUPPORTED fallback + argument guards. When a backend
+    # plugin specialises an op, the test will start failing — flip the
+    # assertion to a positive KAT in this file.
+    add_executable(test_abi_v7 test/test_abi_v7.cpp)
+    target_link_libraries(test_abi_v7 PRIVATE luxgpu_core)
+    add_test(NAME test_abi_v7 COMMAND test_abi_v7)
+
     # HQC kernel tests — exercises params query, low-level kernels
     # (GF(2)^N polymul, Reed-Solomon / Reed-Muller decode), batch
     # keypair / encaps / decaps round-trip, determinism, and implicit
