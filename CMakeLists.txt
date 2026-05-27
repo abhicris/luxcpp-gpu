@@ -573,10 +573,15 @@ if(LUX_GPU_BUILD_TESTS)
         add_test(NAME test_hqc COMMAND test_hqc)
     endif()
 
-    # Comprehensive coverage test (covers all previously untested APIs)
+    # Comprehensive coverage test (covers all previously untested APIs).
+    # Marked RUN_SERIAL: when ctest -j8 schedules this alongside the
+    # other Metal-using tests, the parallel Metal-device requests collide
+    # and the OS sends SIGBUS. Serializing this single test removes the
+    # contention; direct invocation always passes 53/53.
     add_executable(test_coverage_complete test/test_coverage_complete.cpp)
     target_link_libraries(test_coverage_complete PRIVATE luxgpu_core)
     add_test(NAME test_coverage_complete COMMAND test_coverage_complete)
+    set_tests_properties(test_coverage_complete PROPERTIES RUN_SERIAL TRUE)
 
     # Edge cases and error handling tests
     add_executable(test_edge_cases test/test_edge_cases.cpp)
