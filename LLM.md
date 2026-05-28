@@ -67,18 +67,62 @@ luxcpp/gpu/
 | `test_fhe` / `test_fhe_ntt_parity` / `test_ntt` | FHE PBS + NTT |
 | `test_tensor` / `test_buffer` / `test_all` | end-to-end |
 
+## Backend plugins (private moat)
+
+Metal, CUDA, and WebGPU plugin source + .metal/.cu/.wgsl shaders live in
+**`lux-private/gpu-kernels`** — not in this repo. When this CMake sees a
+sibling checkout of that repo at the default location
+(`../../lux-private/gpu-kernels`), it builds the plugins as subprojects
+of this tree. Override with `-DLUX_PRIVATE_GPU_KERNELS_DIR=...`.
+
+```
+lux-private/gpu-kernels/
+├── metal/        → libluxgpu_backend_metal.dylib
+├── webgpu/       → libluxgpu_backend_webgpu.{dylib,so}
+├── cuda/         → libluxgpu_backend_cuda.so
+└── kernels/      # SOURCE OF TRUTH for shaders:
+    ├── crypto/<prim>/{metal,cuda,wgsl,plugin}/   # bls, bn254, kzg, …
+    ├── aivm/{metal,cuda,wgsl}/
+    ├── fhe/{metal,cuda,wgsl}/
+    ├── cevm/{metal,wgsl}/ + cevm/quasar/{metal,wgsl}/
+    ├── dex/{metal,wgsl}/
+    ├── mpcvm/{metal,wgsl}/ + bridgevm/, platformvm/, xvm/, lattice/, gpu/, steel/
+    └── common/
+```
+
+The metal+webgpu plugin CMakeLists stage shaders into a flat-by-domain
+layout under `${BINARY_DIR}/<backend>_backend/staged-shaders/` at
+configure time, preserving the legacy `crypto/foo.metal`,
+`fhe/foo.metal`, `aivm/foo.metal` relpath convention that
+`metal_plugin.mm` and `webgpu_plugin.cpp` load by.
+
+Public history: `luxcpp/metal` and `luxcpp/webgpu` are **archived**
+since 2026-05-28; their commit history was merged into
+`lux-private/gpu-kernels` via `git filter-repo --to-subdirectory-filter`
++ `--allow-unrelated-histories` so every SHA is preserved.
+
 ## Building
 
 ```bash
+# Public-only (CPU backend + ABI tests):
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build
+
+# Full: also build Metal + WebGPU plugins from sibling lux-private:
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    -DLUX_GPU_METAL_BACKEND=ON -DLUX_GPU_DAWN_BACKEND=ON
+cmake --build build -j$(nproc)
+# → build/metal_backend/libluxgpu_backend_metal.dylib
+# → build/webgpu_backend/libluxgpu_backend_webgpu.{dylib,so}
 ```
 
 ## Environment
 
 - `LUX_GPU_BACKEND` — force `metal` / `cuda` / `webgpu` / `cpu`
 - `LUX_GPU_BACKEND_PATH` — extra plugin search dirs (`:` separated)
-- `LUX_METAL_KERNEL_PATH` / `LUX_WGSL_KERNEL_PATH` — shader source roots
+- `LUX_METAL_KERNEL_PATH` / `LUX_WGSL_KERNEL_PATH` — override shader
+  source root (default = compile-time `${BINARY_DIR}/<backend>_backend/
+  staged-shaders` or installed `/usr/local/share/lux-gpu/{metal,wgsl}`)
 
 The Go bindings (`lux/gpu`) wrap this C API via cgo unchanged.
