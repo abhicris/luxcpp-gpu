@@ -9,10 +9,13 @@
 #   - CPU fallback backend (builtin)
 #   - Backend-agnostic tests
 #
-# Backend plugins are built separately:
-#   - luxcpp/metal  → libluxgpu_backend_metal.dylib  (macOS arm64)
-#   - luxcpp/cuda   → libluxgpu_backend_cuda.so      (Linux/Windows)
-#   - luxcpp/webgpu → libluxgpu_backend_webgpu.so    (cross-platform)
+# Backend plugins live in lux-private/gpu-kernels (private moat) and are
+# built independently or as subprojects of this tree:
+#   - lux-private/gpu-kernels/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
+#   - lux-private/gpu-kernels/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
+#   - lux-private/gpu-kernels/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
+# Set -DLUX_PRIVATE_GPU_KERNELS_DIR=<path> to override the sibling-checkout
+# default (../../lux-private/gpu-kernels relative to this file).
 #
 # Usage:
 #   cmake -B build
@@ -483,44 +486,51 @@ set_target_properties(luxgpu_core PROPERTIES
 )
 
 # =============================================================================
-# Backend plugins live in sibling repos and are built independently:
-#   - luxcpp/metal  → libluxgpu_backend_metal.dylib  (macOS arm64)
-#   - luxcpp/cuda   → libluxgpu_backend_cuda.so      (Linux/Windows)
-#   - luxcpp/webgpu → libluxgpu_backend_webgpu.so    (cross-platform)
+# Backend plugins live in lux-private/gpu-kernels and are built as
+# subprojects of this CMake tree when a sibling checkout is present:
+#   - lux-private/gpu-kernels/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
+#   - lux-private/gpu-kernels/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
+#   - lux-private/gpu-kernels/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
 #
-# Add the plugin directories as subprojects if present so they pick up the
-# canonical headers from this tree.
+# Override the checkout location with -DLUX_PRIVATE_GPU_KERNELS_DIR=...
+# Public-only builds (without lux-private) silently skip plugin subprojects;
+# the CPU backend in this repo remains the authoritative reference.
 # =============================================================================
 
-if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../metal/CMakeLists.txt)
+if(NOT LUX_PRIVATE_GPU_KERNELS_DIR)
+    set(LUX_PRIVATE_GPU_KERNELS_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../lux-private/gpu-kernels"
+        CACHE PATH "Path to lux-private/gpu-kernels checkout (for plugin builds)")
+endif()
+
+if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${LUX_PRIVATE_GPU_KERNELS_DIR}/metal/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../metal ${CMAKE_BINARY_DIR}/metal_backend)
+    add_subdirectory(${LUX_PRIVATE_GPU_KERNELS_DIR}/metal ${CMAKE_BINARY_DIR}/metal_backend)
     set(HAS_METAL_BACKEND TRUE)
-    message(STATUS "Metal backend: ENABLED (built from ../metal)")
+    message(STATUS "Metal backend: ENABLED (built from ${LUX_PRIVATE_GPU_KERNELS_DIR}/metal)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/metal_backend/libluxgpu_backend_metal.dylib")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/metal_backend")
-    message(STATUS "          LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders")
 else()
     set(HAS_METAL_BACKEND FALSE)
 endif()
 
 set(HAS_CUDA_BACKEND FALSE)
 
-# WebGPU/Dawn backend plugin. The sibling repo (../webgpu) carries the canonical
-# WGSL kernel set + plugin sources; wiring it as a subproject (rather than
-# expecting a pre-installed dylib) keeps consumers from juggling two trees.
-# Gating: caller opts in via -DLUX_GPU_DAWN_BACKEND=ON. The webgpu CMakeLists
-# carries its own Dawn/wgpu-native detect and fails loudly if neither is
-# present, so leaving the option off by default avoids breaking minimal builds
-# while keeping the wire in place for the WITH_WEBGPU=ON fhe path.
-if(LUX_GPU_DAWN_BACKEND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/CMakeLists.txt)
+# WebGPU/Dawn backend plugin. lux-private/gpu-kernels/webgpu carries the
+# canonical WGSL kernel set + plugin sources; wiring it as a subproject
+# (rather than expecting a pre-installed dylib) keeps consumers from
+# juggling two build trees. Gating: caller opts in via
+# -DLUX_GPU_DAWN_BACKEND=ON. The webgpu CMakeLists carries its own Dawn /
+# wgpu-native detect and fails loudly if neither is present, so leaving
+# the option off by default avoids breaking minimal builds while keeping
+# the wire in place for the WITH_WEBGPU=ON fhe path.
+if(LUX_GPU_DAWN_BACKEND AND EXISTS ${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
+    add_subdirectory(${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
     set(HAS_DAWN_BACKEND TRUE)
-    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ../webgpu)")
+    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/webgpu_backend/libluxgpu_backend_webgpu${CMAKE_SHARED_LIBRARY_SUFFIX}")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/webgpu_backend")
-    message(STATUS "          LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl")
 else()
     set(HAS_DAWN_BACKEND FALSE)
 endif()
@@ -665,7 +675,7 @@ if(LUX_GPU_BUILD_TESTS)
         endif()
         add_test(NAME test_backend_parity COMMAND test_backend_parity)
         set_tests_properties(test_backend_parity PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders"
         )
 
         # MSM cross-backend determinism — focused parity test for the post-MSM
@@ -683,7 +693,7 @@ if(LUX_GPU_BUILD_TESTS)
         target_include_directories(test_msm_parity PRIVATE include src)
         add_test(NAME test_msm_parity COMMAND test_msm_parity)
         set_tests_properties(test_msm_parity PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders"
         )
     endif()
 
@@ -715,7 +725,7 @@ if(LUX_GPU_BUILD_TESTS)
         target_include_directories(test_round_trips PRIVATE include src)
         add_test(NAME test_round_trips COMMAND test_round_trips)
         set_tests_properties(test_round_trips PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders"
         )
     else()
         # CPU-only build: still run round-trips against the CPU backend.
@@ -766,12 +776,14 @@ if(LUX_GPU_BUILD_TESTS)
     # output then fail.)
     set(_test_env "LUX_GPU_BACKEND_PATH=${CMAKE_CURRENT_BINARY_DIR}")
     if(HAS_METAL_BACKEND)
-        list(APPEND _test_env "LUX_METAL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../metal/src/shaders")
+        list(APPEND _test_env "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders")
     endif()
-    # WGSL kernel sources live at webgpu/kernels/wgsl. The path is set
-    # unconditionally so a WebGPU plugin loaded via the dispatcher can find
-    # them. With no WebGPU plugin built, the env var is harmless.
-    list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/../webgpu/kernels/wgsl")
+    # WGSL kernel sources are staged into ${CMAKE_BINARY_DIR}/webgpu_backend/
+    # staged-shaders by lux-private/gpu-kernels/webgpu/CMakeLists. The path is
+    # set unconditionally so a WebGPU plugin loaded via the dispatcher can
+    # find them. With no WebGPU plugin built, the env var is harmless (the
+    # staged-shaders dir simply does not exist).
+    list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders")
     set_tests_properties(test_gpu_core test_kernel_loader test_zk_ops
                         test_coverage_complete test_edge_cases test_backends
                         test_coverage_gaps PROPERTIES
