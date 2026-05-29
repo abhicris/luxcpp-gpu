@@ -779,6 +779,22 @@ if(LUX_GPU_BUILD_TESTS)
     target_include_directories(test_threshold_roundtrip PRIVATE include src)
     add_test(NAME test_threshold_roundtrip COMMAND test_threshold_roundtrip)
 
+    # Threshold-op plugin parity (dlopen path). Loads the GPU backend plugin
+    # at runtime via LUX_GPU_BACKEND_PATH, calls lux_gpu_backend_init, and
+    # asserts byte-equal threshold-op output vs the CPU oracle. SKIPs
+    # cleanly when LUX_GPU_BACKEND_PATH is unset (so the CPU-only ctest run
+    # is unaffected). On spark we point this at the cuda .so; on dbc at the
+    # metal .dylib. Exits 0 on PASS/SKIP, 1 on byte-divergence FAIL.
+    add_executable(test_threshold_plugin_dlopen
+        test/test_threshold_plugin_dlopen.cpp)
+    target_link_libraries(test_threshold_plugin_dlopen PRIVATE
+        luxgpu_core_static
+        ${CMAKE_DL_LIBS}
+    )
+    target_include_directories(test_threshold_plugin_dlopen PRIVATE include src)
+    add_test(NAME test_threshold_plugin_dlopen
+             COMMAND test_threshold_plugin_dlopen)
+
     # Set library path for tests to find plugins. Tests need:
     #   - LUX_GPU_BACKEND_PATH so gpu_core dlopens the Metal/CUDA/WGPU plugin
     #   - LUX_METAL_KERNEL_PATH so the plugin can resolve .metal shaders
