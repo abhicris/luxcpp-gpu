@@ -520,6 +520,11 @@ static LuxBackendError cpu_op_reduce_sum_f32(LuxBackendContext*, LuxBackendBuffe
     auto bi = reinterpret_cast<CPUBuffer*>(in);
     auto bo = reinterpret_cast<CPUBuffer*>(out);
     if (!bi || !bo) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    // L-N2: po[0] = sum writes one float unconditionally; reject if the
+    // caller's output buffer is shorter than sizeof(float). bo->size == 0
+    // is the sentinel for an empty alloc (cpu_buffer_alloc(ctx, 0)), so
+    // we only reject genuinely-too-short buffers.
+    if (bo->size > 0 && bo->size < sizeof(float)) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
 
     const float* pi = static_cast<const float*>(bi->data);
     float* po = static_cast<float*>(bo->data);
@@ -539,6 +544,7 @@ static LuxBackendError cpu_op_reduce_max_f32(LuxBackendContext*, LuxBackendBuffe
     auto bi = reinterpret_cast<CPUBuffer*>(in);
     auto bo = reinterpret_cast<CPUBuffer*>(out);
     if (!bi || !bo || n == 0) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (bo->size > 0 && bo->size < sizeof(float)) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;  // L-N2
 
     const float* pi = static_cast<const float*>(bi->data);
     float* po = static_cast<float*>(bo->data);
@@ -558,6 +564,7 @@ static LuxBackendError cpu_op_reduce_min_f32(LuxBackendContext*, LuxBackendBuffe
     auto bi = reinterpret_cast<CPUBuffer*>(in);
     auto bo = reinterpret_cast<CPUBuffer*>(out);
     if (!bi || !bo || n == 0) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (bo->size > 0 && bo->size < sizeof(float)) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;  // L-N2
 
     const float* pi = static_cast<const float*>(bi->data);
     float* po = static_cast<float*>(bo->data);
