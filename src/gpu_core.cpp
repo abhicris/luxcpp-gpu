@@ -34,6 +34,33 @@ void LuxGPU::set_error(const char* msg) {
 }
 
 // =============================================================================
+// CPU fallback contract
+// =============================================================================
+//
+// Every tensor / softmax / norm / reduce dispatcher below tries the loaded
+// backend's vtbl slot first. When that slot returns LUX_BACKEND_ERROR_NOT_
+// SUPPORTED (a plugin is allowed to legitimately not implement an op, e.g.
+// CUDA's reduce_max in the current build), the dispatcher MUST route to the
+// canonical CPU implementation via g_cpu_backend.vtbl rather than silently
+// returning a zero-filled output. Prior to this contract, axis reductions
+// (lux_tensor_sum at line 1090-1112) already host-round-tripped on missing
+// slot; scalar reduce_sum/max/min/mean and binary/unary/softmax dispatchers
+// did not — they returned 0.0f or zero-filled tensors, byte-diverging from
+// CPU.
+//
+// The fallback helper layout is:
+//   1. read each input buffer out of the current vtbl into a host vector
+//   2. allocate matching CPU-vtbl buffers, copy host data in
+//   3. invoke g_cpu_backend.vtbl->op_X with CPU buffers
+//   4. copy the CPU output buffer back to host, then back to the current vtbl
+//   5. free the CPU buffers
+//
+// Real op errors (anything other than NOT_SUPPORTED) propagate unchanged —
+// we only synthesize a CPU result for "the plugin doesn't implement this".
+//
+// Forward declarations follow the LuxTensor struct.
+
+// =============================================================================
 // Tensor wrapper (bridges plugin buffers to public API)
 // =============================================================================
 
@@ -112,6 +139,322 @@ static void global_init() {
     loader.load_backend("metal");
     loader.load_backend("cuda");
     loader.load_backend("webgpu");
+}
+
+// =============================================================================
+// CPU-fallback helpers (used by every tensor dispatcher below)
+// =============================================================================
+//
+// These helpers assume global_init() has already run — they are only invoked
+// from public-API dispatchers, all of which are reachable only after a
+// LuxGPU* exists, and lux_gpu_create_with_device runs std::call_once.
+//
+// Each helper reads `n*sizeof(float)` bytes from current-vtbl input buffer(s),
+// runs the CPU op via g_cpu_backend.vtbl, and writes the result back to the
+// current-vtbl output buffer. Allocation failures or copy failures bubble out
+// as LUX_BACKEND_ERROR_OUT_OF_MEMORY / LUX_BACKEND_ERROR_INTERNAL respectively.
+//
+// Reduce-mean accepts n==0 by reading lux_tensor_reduce_mean semantics: the
+// CPU implementation rejects n==0 with INVALID_ARGUMENT, and we propagate
+// that. Scalar reduces fall back transparently for n>=1.
+
+// Pull one device buffer from the current vtbl into a host vector. Caller
+// must size `host` to `bytes` before invocation.
+static LuxBackendError pull_buffer_to_host(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* buf, void* host, size_t bytes) {
+    if (!vtbl || !vtbl->buffer_copy_to_host) return LUX_BACKEND_ERROR_INTERNAL;
+    return vtbl->buffer_copy_to_host(ctx, buf, host, bytes);
+}
+
+// Push host bytes into a current-vtbl device buffer.
+static LuxBackendError push_buffer_from_host(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* buf, const void* host, size_t bytes) {
+    if (!vtbl || !vtbl->buffer_copy_from_host) return LUX_BACKEND_ERROR_INTERNAL;
+    return vtbl->buffer_copy_from_host(ctx, buf, host, bytes);
+}
+
+// Wraps the cpu vtbl alloc/copy_in pair. Returns a CPU-vtbl buffer pre-filled
+// with `host_data`, or nullptr on alloc failure.
+static LuxBackendBuffer* cpu_buffer_take_in(const void* host_data, size_t bytes) {
+    if (!g_cpu_backend.vtbl || !g_cpu_backend.vtbl->buffer_alloc_with_data) return nullptr;
+    return g_cpu_backend.vtbl->buffer_alloc_with_data(nullptr, host_data, bytes);
+}
+
+static LuxBackendBuffer* cpu_buffer_take_out(size_t bytes) {
+    if (!g_cpu_backend.vtbl || !g_cpu_backend.vtbl->buffer_alloc) return nullptr;
+    return g_cpu_backend.vtbl->buffer_alloc(nullptr, bytes);
+}
+
+static void cpu_buffer_drop(LuxBackendBuffer* buf) {
+    if (buf && g_cpu_backend.vtbl && g_cpu_backend.vtbl->buffer_free) {
+        g_cpu_backend.vtbl->buffer_free(nullptr, buf);
+    }
+}
+
+using CpuBinaryOp = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, size_t);
+using CpuUnaryOp  = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t);
+using CpuMatmulOp = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, int, int, int);
+using CpuReduce1Op= LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t);
+using CpuSoftmaxOp= LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t, size_t);
+using CpuLayerNormOp = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, size_t, size_t, float);
+using CpuRmsNormOp   = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, size_t, size_t, float);
+using CpuTransposeOp = LuxBackendError (*)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, int, int);
+
+// f32 binary op fallback. Reads n floats from a_dev and b_dev, runs cpu_op on
+// CPU-vtbl buffers, writes n floats to out_dev.
+static LuxBackendError cpu_fallback_binary_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* a_dev, LuxBackendBuffer* b_dev, LuxBackendBuffer* out_dev,
+    size_t n, CpuBinaryOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes = n * sizeof(float);
+    std::vector<float> ah(n), bh(n), oh(n);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, a_dev, ah.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto e2 = pull_buffer_to_host(vtbl, ctx, b_dev, bh.data(), bytes);
+    if (e2 != LUX_BACKEND_OK) return e2;
+    auto a_cpu = cpu_buffer_take_in(ah.data(), bytes);
+    auto b_cpu = cpu_buffer_take_in(bh.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (a_cpu && b_cpu && o_cpu) {
+        rc = cpu_op(nullptr, a_cpu, b_cpu, o_cpu, n);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(a_cpu);
+    cpu_buffer_drop(b_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
+}
+
+static LuxBackendError cpu_fallback_unary_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    size_t n, CpuUnaryOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes = n * sizeof(float);
+    std::vector<float> ih(n), oh(n);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto i_cpu = cpu_buffer_take_in(ih.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, n);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
+}
+
+static LuxBackendError cpu_fallback_matmul_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* a_dev, LuxBackendBuffer* b_dev, LuxBackendBuffer* out_dev,
+    int M, int K, int N, CpuMatmulOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t ab = (size_t)M * (size_t)K * sizeof(float);
+    const size_t bb = (size_t)K * (size_t)N * sizeof(float);
+    const size_t ob = (size_t)M * (size_t)N * sizeof(float);
+    std::vector<float> ah((size_t)M * (size_t)K);
+    std::vector<float> bh((size_t)K * (size_t)N);
+    std::vector<float> oh((size_t)M * (size_t)N);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, a_dev, ah.data(), ab);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto e2 = pull_buffer_to_host(vtbl, ctx, b_dev, bh.data(), bb);
+    if (e2 != LUX_BACKEND_OK) return e2;
+    auto a_cpu = cpu_buffer_take_in(ah.data(), ab);
+    auto b_cpu = cpu_buffer_take_in(bh.data(), bb);
+    auto o_cpu = cpu_buffer_take_out(ob);
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (a_cpu && b_cpu && o_cpu) {
+        rc = cpu_op(nullptr, a_cpu, b_cpu, o_cpu, M, K, N);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), ob);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), ob);
+            }
+        }
+    }
+    cpu_buffer_drop(a_cpu);
+    cpu_buffer_drop(b_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
+}
+
+// Scalar reduce (n→1). Output buffer holds exactly one float.
+static LuxBackendError cpu_fallback_reduce1_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    size_t n, CpuReduce1Op cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t in_bytes = n * sizeof(float);
+    std::vector<float> ih(n);
+    float oh = 0.0f;
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), in_bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto i_cpu = cpu_buffer_take_in(ih.data(), in_bytes);
+    auto o_cpu = cpu_buffer_take_out(sizeof(float));
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, n);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, &oh, sizeof(float));
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, &oh, sizeof(float));
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
+}
+
+// Axis reduce dispatchers (lux_tensor_sum/max/min/mean at line ~1442+)
+// already host-round-trip via cpu_reduce_*_axes host helpers when the
+// plugin slot is null or non-OK; no fallback helper needed here.
+
+// Softmax-like (rows*cols → rows*cols).
+static LuxBackendError cpu_fallback_softmax_like_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    size_t rows, size_t cols, CpuSoftmaxOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes = rows * cols * sizeof(float);
+    std::vector<float> ih(rows * cols), oh(rows * cols);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto i_cpu = cpu_buffer_take_in(ih.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, rows, cols);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
+}
+
+// Layer norm — same I/O shape as softmax_like plus optional gamma/beta dim
+// vectors. Caller passes gamma_dev/beta_dev or nullptr for either.
+static LuxBackendError cpu_fallback_layer_norm_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    LuxBackendBuffer* gamma_dev, LuxBackendBuffer* beta_dev,
+    size_t batch, size_t dim, float eps, CpuLayerNormOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes    = batch * dim * sizeof(float);
+    const size_t weight_b = dim * sizeof(float);
+    std::vector<float> ih(batch * dim), oh(batch * dim);
+    std::vector<float> gh(dim, 0.0f), bh(dim, 0.0f);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    if (gamma_dev) {
+        auto e = pull_buffer_to_host(vtbl, ctx, gamma_dev, gh.data(), weight_b);
+        if (e != LUX_BACKEND_OK) return e;
+    }
+    if (beta_dev) {
+        auto e = pull_buffer_to_host(vtbl, ctx, beta_dev, bh.data(), weight_b);
+        if (e != LUX_BACKEND_OK) return e;
+    }
+    auto i_cpu = cpu_buffer_take_in(ih.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    auto g_cpu = gamma_dev ? cpu_buffer_take_in(gh.data(), weight_b) : nullptr;
+    auto b_cpu = beta_dev  ? cpu_buffer_take_in(bh.data(), weight_b) : nullptr;
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu && (!gamma_dev || g_cpu) && (!beta_dev || b_cpu)) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, g_cpu, b_cpu, batch, dim, eps);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    cpu_buffer_drop(g_cpu);
+    cpu_buffer_drop(b_cpu);
+    return rc;
+}
+
+static LuxBackendError cpu_fallback_rms_norm_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    LuxBackendBuffer* weight_dev,
+    size_t batch, size_t dim, float eps, CpuRmsNormOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes    = batch * dim * sizeof(float);
+    const size_t weight_b = dim * sizeof(float);
+    std::vector<float> ih(batch * dim), oh(batch * dim);
+    std::vector<float> wh(dim, 0.0f);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    if (weight_dev) {
+        auto e = pull_buffer_to_host(vtbl, ctx, weight_dev, wh.data(), weight_b);
+        if (e != LUX_BACKEND_OK) return e;
+    }
+    auto i_cpu = cpu_buffer_take_in(ih.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    auto w_cpu = weight_dev ? cpu_buffer_take_in(wh.data(), weight_b) : nullptr;
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu && (!weight_dev || w_cpu)) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, w_cpu, batch, dim, eps);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    cpu_buffer_drop(w_cpu);
+    return rc;
+}
+
+static LuxBackendError cpu_fallback_transpose_f32(
+    const lux_gpu_backend_vtbl* vtbl, LuxBackendContext* ctx,
+    LuxBackendBuffer* in_dev, LuxBackendBuffer* out_dev,
+    int rows, int cols, CpuTransposeOp cpu_op) {
+    if (!cpu_op) return LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    const size_t bytes = (size_t)rows * (size_t)cols * sizeof(float);
+    std::vector<float> ih((size_t)rows * (size_t)cols), oh((size_t)rows * (size_t)cols);
+    auto e1 = pull_buffer_to_host(vtbl, ctx, in_dev, ih.data(), bytes);
+    if (e1 != LUX_BACKEND_OK) return e1;
+    auto i_cpu = cpu_buffer_take_in(ih.data(), bytes);
+    auto o_cpu = cpu_buffer_take_out(bytes);
+    LuxBackendError rc = LUX_BACKEND_ERROR_OUT_OF_MEMORY;
+    if (i_cpu && o_cpu) {
+        rc = cpu_op(nullptr, i_cpu, o_cpu, rows, cols);
+        if (rc == LUX_BACKEND_OK) {
+            rc = g_cpu_backend.vtbl->buffer_copy_to_host(nullptr, o_cpu, oh.data(), bytes);
+            if (rc == LUX_BACKEND_OK) {
+                rc = push_buffer_from_host(vtbl, ctx, out_dev, oh.data(), bytes);
+            }
+        }
+    }
+    cpu_buffer_drop(i_cpu);
+    cpu_buffer_drop(o_cpu);
+    return rc;
 }
 
 // =============================================================================
@@ -651,20 +994,30 @@ LuxError lux_tensor_to_host(LuxTensor* tensor, void* data, size_t size) {
     return LUX_OK;
 }
 
-// Binary operations helper
+// Binary operations helper. `op` is the loaded backend's slot (may be null).
+// `cpu_op` is g_cpu_backend.vtbl's slot — always non-null, used as fallback
+// when the plugin returns NOT_SUPPORTED or the slot is null. Real op errors
+// (anything other than LUX_BACKEND_ERROR_NOT_SUPPORTED) bubble out unchanged.
 static LuxTensor* binary_op(LuxGPU* gpu, LuxTensor* a, LuxTensor* b,
-                            LuxBackendError (*op)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, size_t)) {
+                            LuxBackendError (*op)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, LuxBackendBuffer*, size_t),
+                            CpuBinaryOp cpu_op) {
     if (!gpu || !a || !b || a->shape != b->shape) return nullptr;
 
     auto out = lux_tensor_zeros(gpu, a->shape.data(), static_cast<int>(a->shape.size()), a->dtype);
     if (!out) return nullptr;
 
-    if (op && a->device_buffer && b->device_buffer && out->device_buffer) {
-        LuxBackendError err = op(gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, static_cast<size_t>(a->size()));
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(a->device_buffer && b->device_buffer && out->device_buffer)) return out;
+
+    const size_t n = static_cast<size_t>(a->size());
+    LuxBackendError err = op
+        ? op(gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, n)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_binary_f32(gpu->vtbl, gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, n, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
@@ -672,22 +1025,22 @@ static LuxTensor* binary_op(LuxGPU* gpu, LuxTensor* a, LuxTensor* b,
 
 LuxTensor* lux_tensor_add(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
     if (!gpu || !gpu->vtbl) return nullptr;
-    return binary_op(gpu, a, b, gpu->vtbl->op_add_f32);
+    return binary_op(gpu, a, b, gpu->vtbl->op_add_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_add_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_sub(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
     if (!gpu || !gpu->vtbl) return nullptr;
-    return binary_op(gpu, a, b, gpu->vtbl->op_sub_f32);
+    return binary_op(gpu, a, b, gpu->vtbl->op_sub_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_sub_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_mul(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
     if (!gpu || !gpu->vtbl) return nullptr;
-    return binary_op(gpu, a, b, gpu->vtbl->op_mul_f32);
+    return binary_op(gpu, a, b, gpu->vtbl->op_mul_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_mul_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_div(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_div_f32) return nullptr;
-    return binary_op(gpu, a, b, gpu->vtbl->op_div_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return binary_op(gpu, a, b, gpu->vtbl->op_div_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_div_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_matmul(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
@@ -703,14 +1056,18 @@ LuxTensor* lux_tensor_matmul(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
     auto out = lux_tensor_zeros(gpu, out_shape, 2, a->dtype);
     if (!out) return nullptr;
 
-    if (gpu->vtbl->op_matmul_f32 && a->device_buffer && b->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_matmul_f32(
-            gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, M, K, N
-        );
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(a->device_buffer && b->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_matmul_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_matmul_f32
+        ? gpu->vtbl->op_matmul_f32(gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, M, K, N)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_matmul_f32(gpu->vtbl, gpu->ctx, a->device_buffer, b->device_buffer, out->device_buffer, M, K, N, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
@@ -721,138 +1078,133 @@ LuxTensor* lux_tensor_matmul(LuxGPU* gpu, LuxTensor* a, LuxTensor* b) {
 // =============================================================================
 
 static LuxTensor* unary_op(LuxGPU* gpu, LuxTensor* t,
-                           LuxBackendError (*op)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t)) {
-    if (!gpu || !gpu->vtbl || !t || !op) return nullptr;
+                           LuxBackendError (*op)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t),
+                           CpuUnaryOp cpu_op) {
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = op(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    const size_t n = static_cast<size_t>(t->size());
+    LuxBackendError err = op
+        ? op(gpu->ctx, t->device_buffer, out->device_buffer, n)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_unary_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, n, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
 }
 
 LuxTensor* lux_tensor_neg(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_neg_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_neg_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_neg_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_neg_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_exp(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_exp_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_exp_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_exp_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_exp_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_log(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_log_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_log_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_log_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_log_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_sqrt(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_sqrt_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_sqrt_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_sqrt_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_sqrt_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_abs(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_abs_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_abs_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_abs_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_abs_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_tanh(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_tanh_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_tanh_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_tanh_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_tanh_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_sigmoid(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_sigmoid_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_sigmoid_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_sigmoid_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_sigmoid_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_relu(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_relu_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_relu_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_relu_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_relu_f32 : nullptr);
 }
 
 LuxTensor* lux_tensor_gelu(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !gpu->vtbl->op_gelu_f32) return nullptr;
-    return unary_op(gpu, t, gpu->vtbl->op_gelu_f32);
+    if (!gpu || !gpu->vtbl) return nullptr;
+    return unary_op(gpu, t, gpu->vtbl->op_gelu_f32, g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_gelu_f32 : nullptr);
 }
 
 // =============================================================================
 // Scalar reductions
 // =============================================================================
 
-float lux_tensor_reduce_sum(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_reduce_sum_f32) return 0.0f;
+// Shared scalar reduce helper. Honours the plugin's op return code: on
+// NOT_SUPPORTED, route to g_cpu_backend.vtbl. On any real backend error,
+// return 0.0f (legacy callers can't surface an error code from a scalar
+// return; the host-side `result` stays at its zero default). All scalar
+// reduces share this path so the silent-zero bug Red found in the CUDA
+// path closes uniformly across CUDA / Metal / WebGPU.
+static float scalar_reduce(LuxGPU* gpu, LuxTensor* t,
+                           LuxBackendError (*op)(LuxBackendContext*, LuxBackendBuffer*, LuxBackendBuffer*, size_t),
+                           CpuReduce1Op cpu_op) {
+    if (!gpu || !gpu->vtbl || !t) return 0.0f;
 
     int64_t one = 1;
     auto out = lux_tensor_zeros(gpu, &one, 1, LUX_FLOAT32);
     if (!out) return 0.0f;
 
-    if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_sum_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-    }
-
     float result = 0.0f;
-    lux_tensor_to_host(out, &result, sizeof(float));
+    if (t->device_buffer && out->device_buffer) {
+        const size_t n = static_cast<size_t>(t->size());
+        LuxBackendError err = op
+            ? op(gpu->ctx, t->device_buffer, out->device_buffer, n)
+            : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+        if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+            err = cpu_fallback_reduce1_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, n, cpu_op);
+        }
+        if (err == LUX_BACKEND_OK) {
+            lux_tensor_to_host(out, &result, sizeof(float));
+        }
+    }
     lux_tensor_destroy(out);
     return result;
+}
+
+float lux_tensor_reduce_sum(LuxGPU* gpu, LuxTensor* t) {
+    if (!gpu || !gpu->vtbl) return 0.0f;
+    return scalar_reduce(gpu, t, gpu->vtbl->op_reduce_sum_f32,
+                         g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_reduce_sum_f32 : nullptr);
 }
 
 float lux_tensor_reduce_max(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_reduce_max_f32) return 0.0f;
-
-    int64_t one = 1;
-    auto out = lux_tensor_zeros(gpu, &one, 1, LUX_FLOAT32);
-    if (!out) return 0.0f;
-
-    if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_max_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-    }
-
-    float result = 0.0f;
-    lux_tensor_to_host(out, &result, sizeof(float));
-    lux_tensor_destroy(out);
-    return result;
+    if (!gpu || !gpu->vtbl) return 0.0f;
+    return scalar_reduce(gpu, t, gpu->vtbl->op_reduce_max_f32,
+                         g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_reduce_max_f32 : nullptr);
 }
 
 float lux_tensor_reduce_min(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_reduce_min_f32) return 0.0f;
-
-    int64_t one = 1;
-    auto out = lux_tensor_zeros(gpu, &one, 1, LUX_FLOAT32);
-    if (!out) return 0.0f;
-
-    if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_min_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-    }
-
-    float result = 0.0f;
-    lux_tensor_to_host(out, &result, sizeof(float));
-    lux_tensor_destroy(out);
-    return result;
+    if (!gpu || !gpu->vtbl) return 0.0f;
+    return scalar_reduce(gpu, t, gpu->vtbl->op_reduce_min_f32,
+                         g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_reduce_min_f32 : nullptr);
 }
 
 float lux_tensor_reduce_mean(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_reduce_mean_f32) return 0.0f;
-
-    int64_t one = 1;
-    auto out = lux_tensor_zeros(gpu, &one, 1, LUX_FLOAT32);
-    if (!out) return 0.0f;
-
-    if (t->device_buffer && out->device_buffer) {
-        gpu->vtbl->op_reduce_mean_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-    }
-
-    float result = 0.0f;
-    lux_tensor_to_host(out, &result, sizeof(float));
-    lux_tensor_destroy(out);
-    return result;
+    if (!gpu || !gpu->vtbl) return 0.0f;
+    return scalar_reduce(gpu, t, gpu->vtbl->op_reduce_mean_f32,
+                         g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_reduce_mean_f32 : nullptr);
 }
 
 // =============================================================================
@@ -1226,7 +1578,7 @@ LuxTensor* lux_tensor_min(LuxGPU* gpu, LuxTensor* t, const int* axes, int naxes)
 // =============================================================================
 
 LuxTensor* lux_tensor_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_softmax_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
     if (t->shape.size() < 1) return nullptr;
 
     // For now, only support last axis softmax
@@ -1237,19 +1589,25 @@ LuxTensor* lux_tensor_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_softmax_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols);
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_softmax_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_softmax_f32
+        ? gpu->vtbl->op_softmax_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_softmax_like_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, rows, cols, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
 }
 
 LuxTensor* lux_tensor_log_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_log_softmax_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
     if (t->shape.size() < 1) return nullptr;
 
     (void)axis;
@@ -1259,19 +1617,25 @@ LuxTensor* lux_tensor_log_softmax(LuxGPU* gpu, LuxTensor* t, int axis) {
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_log_softmax_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols);
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_log_softmax_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_log_softmax_f32
+        ? gpu->vtbl->op_log_softmax_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_softmax_like_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, rows, cols, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
 }
 
 LuxTensor* lux_tensor_layer_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* gamma, LuxTensor* beta, float eps) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_layer_norm_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
     if (t->shape.size() < 1) return nullptr;
 
     size_t dim = static_cast<size_t>(t->shape.back());
@@ -1283,22 +1647,25 @@ LuxTensor* lux_tensor_layer_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* gamma, Lu
     LuxBackendBuffer* gamma_buf = gamma ? gamma->device_buffer : nullptr;
     LuxBackendBuffer* beta_buf = beta ? beta->device_buffer : nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_layer_norm_f32(
-            gpu->ctx, t->device_buffer, out->device_buffer,
-            gamma_buf, beta_buf, batch_size, dim, eps
-        );
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_layer_norm_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_layer_norm_f32
+        ? gpu->vtbl->op_layer_norm_f32(gpu->ctx, t->device_buffer, out->device_buffer, gamma_buf, beta_buf, batch_size, dim, eps)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_layer_norm_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, gamma_buf, beta_buf, batch_size, dim, eps, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
 }
 
 LuxTensor* lux_tensor_rms_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* weight, float eps) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_rms_norm_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
     if (t->shape.size() < 1) return nullptr;
 
     size_t dim = static_cast<size_t>(t->shape.back());
@@ -1309,15 +1676,18 @@ LuxTensor* lux_tensor_rms_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* weight, flo
 
     LuxBackendBuffer* weight_buf = weight ? weight->device_buffer : nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_rms_norm_f32(
-            gpu->ctx, t->device_buffer, out->device_buffer,
-            weight_buf, batch_size, dim, eps
-        );
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_rms_norm_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_rms_norm_f32
+        ? gpu->vtbl->op_rms_norm_f32(gpu->ctx, t->device_buffer, out->device_buffer, weight_buf, batch_size, dim, eps)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_rms_norm_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, weight_buf, batch_size, dim, eps, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
@@ -1328,7 +1698,7 @@ LuxTensor* lux_tensor_rms_norm(LuxGPU* gpu, LuxTensor* t, LuxTensor* weight, flo
 // =============================================================================
 
 LuxTensor* lux_tensor_transpose(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_transpose_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
     if (t->shape.size() != 2) return nullptr;
 
     int rows = static_cast<int>(t->shape[0]);
@@ -1338,29 +1708,42 @@ LuxTensor* lux_tensor_transpose(LuxGPU* gpu, LuxTensor* t) {
     auto out = lux_tensor_zeros(gpu, out_shape, 2, t->dtype);
     if (!out) return nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_transpose_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols);
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_transpose_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_transpose_f32
+        ? gpu->vtbl->op_transpose_f32(gpu->ctx, t->device_buffer, out->device_buffer, rows, cols)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_transpose_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, rows, cols, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
 }
 
 LuxTensor* lux_tensor_copy(LuxGPU* gpu, LuxTensor* t) {
-    if (!gpu || !gpu->vtbl || !t || !gpu->vtbl->op_copy_f32) return nullptr;
+    if (!gpu || !gpu->vtbl || !t) return nullptr;
 
     auto out = lux_tensor_zeros(gpu, t->shape.data(), static_cast<int>(t->shape.size()), t->dtype);
     if (!out) return nullptr;
 
-    if (t->device_buffer && out->device_buffer) {
-        LuxBackendError err = gpu->vtbl->op_copy_f32(gpu->ctx, t->device_buffer, out->device_buffer, static_cast<size_t>(t->size()));
-        if (err != LUX_BACKEND_OK) {
-            delete out;
-            return nullptr;
-        }
+    if (!(t->device_buffer && out->device_buffer)) return out;
+
+    const size_t n = static_cast<size_t>(t->size());
+    auto cpu_op = g_cpu_backend.vtbl ? g_cpu_backend.vtbl->op_copy_f32 : nullptr;
+    LuxBackendError err = gpu->vtbl->op_copy_f32
+        ? gpu->vtbl->op_copy_f32(gpu->ctx, t->device_buffer, out->device_buffer, n)
+        : LUX_BACKEND_ERROR_NOT_SUPPORTED;
+    if (err == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+        err = cpu_fallback_unary_f32(gpu->vtbl, gpu->ctx, t->device_buffer, out->device_buffer, n, cpu_op);
+    }
+    if (err != LUX_BACKEND_OK) {
+        delete out;
+        return nullptr;
     }
 
     return out;
