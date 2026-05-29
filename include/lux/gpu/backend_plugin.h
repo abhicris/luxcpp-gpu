@@ -163,11 +163,22 @@ typedef struct lux_gpu_backend_vtbl {
     );
 
     // TFHE keyswitch. KSK rows encode an LWE encryption (under the OUT key)
-    // of  −s_{in_idx} · q / B^{level+1}  where B = 2^base_log and
-    // s_{in_idx} is the IN secret-key coordinate. Accumulating
-    // +digit · KSK[in_idx][level] over the signed-base-B decomposition of
-    // lwe_in[in_idx] yields the keyswitched ciphertext under the OUT key.
-    // Callers MUST follow this convention.
+    // of  +s_{in_idx} · q / B^{level+1}  where B = 2^base_log and
+    // s_{in_idx} is the IN secret-key coordinate (OpenFHE convention).
+    // Accumulating  −digit · KSK[in_idx][level]  over the signed-base-B
+    // decomposition of lwe_in[in_idx] yields the keyswitched ciphertext
+    // under the OUT key. Callers MUST follow this convention; the
+    // canonical CPU impl at lux::fhe::run_tfhe_keyswitch
+    // (cpu_fhe_helpers.hpp:629) and the parity-test KSK construction at
+    // test/test_backend_parity.cpp:3651-3675 both use this sign.
+    //
+    // Equivalence note: the negated convention (KSK encodes −s·gadget,
+    // accumulate +digit·KSK) is mathematically the same up to
+    // simultaneous sign-flips of every row body and every accumulation
+    // step. Prior versions of this comment described that negated
+    // convention; callers building against ABI v6 must regenerate KSK
+    // using the +s encoding to stay parity-equal with the canonical CPU
+    // body.
     LuxBackendError (*op_tfhe_keyswitch)(
         LuxBackendContext* ctx,
         const uint64_t* lwe_in, uint64_t* lwe_out,
