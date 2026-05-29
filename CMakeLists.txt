@@ -371,31 +371,40 @@ endif()
 # (in luxcpp/crypto). When a Metal/CUDA kernel substrate lands at
 # luxcpp/crypto/{mldsa,slhdsa}/gpu/<backend>/ this library becomes the CPU
 # correctness oracle and floor.
-add_library(luxgpu_dilithium_host STATIC src/dilithium_host.cpp)
-target_include_directories(luxgpu_dilithium_host
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-set_target_properties(luxgpu_dilithium_host PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    OUTPUT_NAME "luxgpu_dilithium_host"
-)
+# src/dilithium_host.cpp and src/slhdsa_sign_host.cpp are referenced but
+# not present in this branch — the .cpp files were not pushed alongside
+# the CMakeLists.txt edit that added these targets. Build them only when
+# the source files actually exist; otherwise skip cleanly so cross-arch
+# CI (Linux/CUDA, macOS/Metal) can still configure.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/dilithium_host.cpp)
+    add_library(luxgpu_dilithium_host STATIC src/dilithium_host.cpp)
+    target_include_directories(luxgpu_dilithium_host
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    set_target_properties(luxgpu_dilithium_host PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        OUTPUT_NAME "luxgpu_dilithium_host"
+    )
+endif()
 
-add_library(luxgpu_slhdsa_host STATIC src/slhdsa_sign_host.cpp)
-target_include_directories(luxgpu_slhdsa_host
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-set_target_properties(luxgpu_slhdsa_host PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    OUTPUT_NAME "luxgpu_slhdsa_host"
-)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/slhdsa_sign_host.cpp)
+    add_library(luxgpu_slhdsa_host STATIC src/slhdsa_sign_host.cpp)
+    target_include_directories(luxgpu_slhdsa_host
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    set_target_properties(luxgpu_slhdsa_host PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        OUTPUT_NAME "luxgpu_slhdsa_host"
+    )
+endif()
 
 # Static library (for embedding in Go/Rust)
 add_library(luxgpu_core_static STATIC ${CORE_SOURCES})
