@@ -101,8 +101,8 @@ bool test_ringtail(Backend& cpu, Backend& gpu) {
     std::vector<std::vector<uint8_t>> cpu_out(kCount, std::vector<uint8_t>(kRingtailPolyBytes));
     std::vector<std::vector<uint8_t>> gpu_out(kCount, std::vector<uint8_t>(kRingtailPolyBytes));
     for (size_t i = 0; i < kCount; ++i) {
-        seed_buf(shares[i].data(), shares[i].size(), 0x1A1Cu0 + i);
-        seed_buf(msgs[i].data(), msgs[i].size(), 0xDEADBEEFu + i);
+        seed_buf(shares[i].data(), shares[i].size(), 0x1A1C0000ULL + i);
+        seed_buf(msgs[i].data(),   msgs[i].size(),   0xDEADBEEFULL + i);
     }
     std::vector<const uint8_t*> share_p(kCount), msg_p(kCount);
     std::vector<uint8_t*> cpu_p(kCount), gpu_p(kCount);
