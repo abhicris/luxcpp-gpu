@@ -582,12 +582,16 @@ if(LUX_GPU_BUILD_TESTS)
     # only re-exports it for plugin clients.
     if(LUX_GPU_HQC_KERNELS)
         add_executable(test_hqc test/test_hqc.cpp)
-        # Order matters: standalone RNG must come first so its
-        # `randombytes` is in the link line before PQClean references
-        # it.
+        # Order matters for static-archive resolution: the consumer
+        # (luxgpu_hqc) must appear BEFORE the provider
+        # (luxgpu_hqc_standalone_rng) so the unresolved `randombytes`
+        # reference is on the table when the linker scans the standalone
+        # archive. Putting the provider first means no objects get
+        # pulled from it (nothing is undefined yet) and the consumer
+        # later fails to resolve.
         target_link_libraries(test_hqc PRIVATE
-            luxgpu_hqc_standalone_rng
             luxgpu_hqc
+            luxgpu_hqc_standalone_rng
         )
         add_test(NAME test_hqc COMMAND test_hqc)
     endif()
