@@ -38,7 +38,7 @@ extern "C" {
 // =============================================================================
 
 #define LUX_GPU_VERSION_MAJOR 0
-#define LUX_GPU_VERSION_MINOR 2
+#define LUX_GPU_VERSION_MINOR 3
 #define LUX_GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -93,6 +93,35 @@ typedef struct LuxGPU LuxGPU;
 typedef struct LuxTensor LuxTensor;
 typedef struct LuxStream LuxStream;
 typedef struct LuxEvent LuxEvent;
+typedef struct LuxBuffer LuxBuffer;
+
+// =============================================================================
+// Buffer Memory Type (introduced v0.3)
+//
+// LUX_MEM_DEVICE  — GPU-only memory. Fastest device access; copy-in/out
+//                   via lux_gpu_buffer_write/read. lux_gpu_buffer_data
+//                   returns NULL.
+// LUX_MEM_SHARED  — Unified / host-mapped memory. On Apple UMA the
+//                   pointer returned by lux_gpu_buffer_data IS the same
+//                   memory the GPU reads (zero-copy). On CUDA-managed it
+//                   is the cudaMallocManaged pointer. On Dawn it is the
+//                   mappedAtCreation range. On the CPU backend it is the
+//                   underlying malloc pointer. Falls back to LUX_MEM_HOST
+//                   semantics on backends without unified memory.
+// LUX_MEM_HOST    — Plain host-allocated memory. Always returns a valid
+//                   host pointer. Backends that lack unified memory but
+//                   support discrete copies will stage uploads on
+//                   submit.
+//
+// Backwards-compat: the existing LuxTensor / vtbl path uses host-staged
+// copy-in/out and is unaffected. LuxBuffer is the only new surface.
+// =============================================================================
+
+typedef enum {
+    LUX_MEM_DEVICE = 0,  // GPU-only — no host pointer
+    LUX_MEM_SHARED = 1,  // Unified / mapped — zero-copy host access on UMA
+    LUX_MEM_HOST   = 2,  // Plain host RAM
+} LuxMemType;
 
 // =============================================================================
 // Device Info
@@ -166,6 +195,58 @@ int lux_device_count(LuxBackend backend);
 
 // Get device info for backend/index
 LuxError lux_device_info(LuxBackend backend, int index, LuxDeviceInfo* info);
+
+// =============================================================================
+// Buffer Operations (introduced v0.3)
+//
+// Raw byte buffers, lower-level than LuxTensor. Used by consumers that
+// want zero-copy unified-memory access on UMA backends without paying for
+// the typed Tensor wrapper. The multichain builder backs its MvMem SoA
+// arrays with LUX_MEM_SHARED buffers for direct GPU access.
+// =============================================================================
+
+// Allocate a raw buffer. `mem_type` selects the storage class. Returns NULL
+// on OOM or if the requested mem_type is not supported by the active backend
+// (in which case the caller should fall back to LUX_MEM_HOST or check
+// lux_gpu_error for diagnostics).
+LuxBuffer* lux_gpu_buffer_create(LuxGPU* gpu, size_t bytes, LuxMemType mem_type);
+
+// Destroy a buffer. Safe with NULL.
+void lux_gpu_buffer_destroy(LuxBuffer* buf);
+
+// Return the buffer size in bytes (the value originally passed to
+// lux_gpu_buffer_create). Returns 0 on NULL.
+size_t lux_gpu_buffer_size(LuxBuffer* buf);
+
+// Return the LuxMemType the buffer was created with. Returns LUX_MEM_DEVICE
+// on NULL (the "no access" sentinel).
+LuxMemType lux_gpu_buffer_mem_type(LuxBuffer* buf);
+
+// Returns a host-accessible pointer to a SHARED (unified) buffer's memory.
+// Returns NULL if the buffer was created with LUX_MEM_DEVICE (GPU-only) or
+// if the backend doesn't support host-mapped buffers (in which case the
+// caller should recreate with LUX_MEM_HOST or use the copy-in/out path).
+// The pointer remains valid until lux_gpu_buffer_destroy.
+//
+// Backend behavior:
+//   - Metal (Apple UMA): [mtlBuffer contents] — DRAM is unified so the
+//     pointer is the same memory the GPU reads.
+//   - CUDA managed:     cudaMallocManaged pointer (host-accessible).
+//   - Dawn/WebGPU:      mappedAtCreation getMappedRange (when supported).
+//   - CPU backend:      the underlying malloc pointer.
+//
+// Multichain backs its MvMem SoA tables with zero-copy SHARED buffers.
+void* lux_gpu_buffer_data(LuxBuffer* buf);
+
+// Copy `bytes` from `src` into the buffer at offset 0. Returns LUX_OK on
+// success. For LUX_MEM_SHARED / LUX_MEM_HOST the caller can also just
+// memcpy into lux_gpu_buffer_data(buf) directly; this entry exists so
+// LUX_MEM_DEVICE buffers (no host pointer) have a documented write path.
+LuxError lux_gpu_buffer_write(LuxBuffer* buf, const void* src, size_t bytes);
+
+// Read `bytes` from the buffer at offset 0 into `dst`. Same fall-back
+// rationale as lux_gpu_buffer_write.
+LuxError lux_gpu_buffer_read(LuxBuffer* buf, void* dst, size_t bytes);
 
 // =============================================================================
 // Tensor Operations

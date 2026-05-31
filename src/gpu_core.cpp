@@ -958,6 +958,118 @@ void lux_tensor_destroy(LuxTensor* tensor) {
     delete tensor;
 }
 
+// =============================================================================
+// LuxBuffer — raw byte buffer with explicit memory class.
+//
+// Public surface introduced in v0.3 for callers (multichain, FHE state) that
+// want zero-copy access on UMA backends without paying for LuxTensor's
+// typed wrapper. The implementation reuses the existing vtbl buffer_alloc /
+// buffer_free / buffer_get_host_ptr triplet so every backend already
+// supports it; the LuxBuffer struct just records the memtype the caller
+// chose so lux_gpu_buffer_data can return NULL for LUX_MEM_DEVICE without
+// dispatching down to the backend (which has no notion of memtype).
+//
+// LUX_MEM_SHARED behavior is backend-defined:
+//   - Metal (Apple UMA): buffer_get_host_ptr → [mtlBuffer contents]; the
+//     pointer IS the device-readable memory.
+//   - CUDA managed: buffer_get_host_ptr → cudaMallocManaged pointer.
+//   - Dawn/WebGPU: buffer_get_host_ptr → mappedAtCreation getMappedRange,
+//     or NULL if the backend didn't allocate a mapped buffer.
+//   - CPU backend: buffer_get_host_ptr → underlying malloc pointer.
+//
+// LUX_MEM_HOST always returns a valid host pointer (same as SHARED on
+// CPU/Metal; on CUDA/Dawn it allocates a discrete host staging buffer).
+// =============================================================================
+
+struct LuxBuffer {
+    LuxBackendBuffer* backend_buffer = nullptr;
+    const lux_gpu_backend_vtbl* vtbl = nullptr;
+    LuxBackendContext* ctx = nullptr;
+    size_t bytes = 0;
+    LuxMemType mem_type = LUX_MEM_DEVICE;
+
+    ~LuxBuffer() {
+        if (backend_buffer && vtbl && vtbl->buffer_free && ctx) {
+            vtbl->buffer_free(ctx, backend_buffer);
+        }
+    }
+};
+
+LuxBuffer* lux_gpu_buffer_create(LuxGPU* gpu, size_t bytes, LuxMemType mem_type) {
+    if (!gpu || bytes == 0) return nullptr;
+
+    const lux_gpu_backend_vtbl* vtbl = nullptr;
+    LuxBackendContext* ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(gpu->backend_mu);
+        vtbl = gpu->vtbl;
+        ctx = gpu->ctx;
+    }
+    if (!vtbl || !vtbl->buffer_alloc) {
+        gpu->set_error("buffer_alloc not supported by active backend");
+        return nullptr;
+    }
+
+    LuxBackendBuffer* bb = vtbl->buffer_alloc(ctx, bytes);
+    if (!bb) {
+        gpu->set_error("buffer_alloc returned NULL (out of memory)");
+        return nullptr;
+    }
+
+    auto* buf = new LuxBuffer();
+    buf->backend_buffer = bb;
+    buf->vtbl = vtbl;
+    buf->ctx = ctx;
+    buf->bytes = bytes;
+    buf->mem_type = mem_type;
+    return buf;
+}
+
+void lux_gpu_buffer_destroy(LuxBuffer* buf) {
+    delete buf;
+}
+
+size_t lux_gpu_buffer_size(LuxBuffer* buf) {
+    return buf ? buf->bytes : 0;
+}
+
+LuxMemType lux_gpu_buffer_mem_type(LuxBuffer* buf) {
+    return buf ? buf->mem_type : LUX_MEM_DEVICE;
+}
+
+void* lux_gpu_buffer_data(LuxBuffer* buf) {
+    // LUX_MEM_DEVICE has no host pointer by definition. Returning NULL is
+    // the documented contract — callers route through buffer_write/read.
+    if (!buf || buf->mem_type == LUX_MEM_DEVICE) return nullptr;
+    if (!buf->vtbl || !buf->vtbl->buffer_get_host_ptr) return nullptr;
+    // For LUX_MEM_SHARED / LUX_MEM_HOST: backends that don't support host
+    // mapping return NULL from buffer_get_host_ptr; callers must check and
+    // either recreate with copy-in/out or accept the NULL.
+    return buf->vtbl->buffer_get_host_ptr(buf->ctx, buf->backend_buffer);
+}
+
+LuxError lux_gpu_buffer_write(LuxBuffer* buf, const void* src, size_t bytes) {
+    if (!buf || !src) return LUX_ERROR_INVALID_ARGUMENT;
+    if (bytes > buf->bytes) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!buf->vtbl || !buf->vtbl->buffer_copy_from_host) {
+        return LUX_ERROR_NOT_SUPPORTED;
+    }
+    LuxBackendError err = buf->vtbl->buffer_copy_from_host(
+        buf->ctx, buf->backend_buffer, src, bytes);
+    return translate_backend_error(err);
+}
+
+LuxError lux_gpu_buffer_read(LuxBuffer* buf, void* dst, size_t bytes) {
+    if (!buf || !dst) return LUX_ERROR_INVALID_ARGUMENT;
+    if (bytes > buf->bytes) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!buf->vtbl || !buf->vtbl->buffer_copy_to_host) {
+        return LUX_ERROR_NOT_SUPPORTED;
+    }
+    LuxBackendError err = buf->vtbl->buffer_copy_to_host(
+        buf->ctx, buf->backend_buffer, dst, bytes);
+    return translate_backend_error(err);
+}
+
 int lux_tensor_ndim(LuxTensor* tensor) {
     return tensor ? static_cast<int>(tensor->shape.size()) : 0;
 }

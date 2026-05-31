@@ -24,7 +24,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(lux-gpu-core
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Lightweight GPU acceleration core with plugin architecture"
     LANGUAGES C CXX
 )
@@ -196,6 +196,7 @@ set(CORE_SOURCES
     src/gpu_core.cpp
     src/kernel_loader.cpp
     src/zk_ops.cpp
+    src/zk_groth16.cpp
 )
 
 # CPU backend (builtin, optional but recommended)
@@ -571,6 +572,26 @@ if(LUX_GPU_BUILD_TESTS)
     add_executable(test_abi_v7 test/test_abi_v7.cpp)
     target_link_libraries(test_abi_v7 PRIVATE luxgpu_core)
     add_test(NAME test_abi_v7 COMMAND test_abi_v7)
+
+    # v0.3 LuxBuffer API: sanity over create / destroy / data / write / read
+    # across LUX_MEM_SHARED and LUX_MEM_DEVICE. Multichain consumes this
+    # surface for zero-copy MvMem SoA storage on UMA backends.
+    add_executable(test_buffer_data test/test_buffer_data.cpp)
+    target_link_libraries(test_buffer_data PRIVATE luxgpu_core)
+    add_test(NAME test_buffer_data COMMAND test_buffer_data)
+
+    # v0.3 Groth16 batch verify (BLS12-381). Real pairing-equation
+    # round-trip plus malformed-vk / tampered-proof / mixed-batch coverage.
+    # The pairing path needs blst; without it the test asserts the
+    # honest NOT_SUPPORTED fallback.
+    add_executable(test_zk_groth16 test/test_zk_groth16.cpp)
+    target_link_libraries(test_zk_groth16 PRIVATE luxgpu_core)
+    if(LUX_GPU_LINK_BLST)
+        target_include_directories(test_zk_groth16 PRIVATE ${LUX_BLST_INCLUDE_DIR})
+        target_link_libraries(test_zk_groth16 PRIVATE ${LUX_BLST_LIB})
+        target_compile_definitions(test_zk_groth16 PRIVATE LUX_GPU_LINK_BLST=1)
+    endif()
+    add_test(NAME test_zk_groth16 COMMAND test_zk_groth16)
 
     # HQC kernel tests — exercises params query, low-level kernels
     # (GF(2)^N polymul, Reed-Solomon / Reed-Muller decode), batch
