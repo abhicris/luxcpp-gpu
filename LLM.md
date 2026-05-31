@@ -33,12 +33,19 @@ luxcpp/gpu/
   primitive now has exactly one canonical implementation in
   `cpu_fhe_helpers.hpp` / `bn254_field.hpp` / `bls12_381_field.hpp`; the
   Metal/CUDA/WGSL backends wrap those rather than duplicating.
-- **Plugin ABI v5** (header `LUX_GPU_BACKEND_ABI_VERSION`). v3 added a
+- **Plugin ABI v8** (header `LUX_GPU_BACKEND_ABI_VERSION`). v3 added a
   `vtbl_size` cookie so an older core refuses a plugin with a longer
   vtbl; v4 made `close_handle` idempotent; v5 gated `set_backend` to
   refuse swapping while tensors against the old backend are still live
-  (no UAF). The loader validates `abi_version`, `vtbl_size`, and every
-  critical-slot pointer before dispatching.
+  (no UAF); v6 added op_bn254_pairing + op_modexp with CPU fallback;
+  v7 added the EIP-2537 BLS12-381 surface, EIP-4844 KZG, and CLOB
+  DEX matcher; v8 added the FIPS 202 SHA3-256 + SHAKE256 XOF
+  primitives (op_sha3_256_hash, op_shake256_hash) at public surface
+  v0.4 — distinct from the Ethereum keccak256 already at v0.3
+  (different padding domain separator: 0x06/0x1F vs 0x01). Used by
+  multichain-cpp MERKLE_SHA3 walks and p3q transcript hashing. The
+  loader validates `abi_version`, `vtbl_size`, and every critical-
+  slot pointer before dispatching.
 - **Canonical FHE**: `cpu_fhe_helpers.hpp` exposes
   `lux::fhe::run_tfhe_bootstrap` / `run_tfhe_keyswitch` /
   `run_blind_rotate`. CPU/CUDA/WebGPU all call the same reference for

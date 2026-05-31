@@ -42,7 +42,16 @@ extern "C" {
 // canonical CPU c-abi in luxcpp/crypto/{bls,kzg}; op_dex_match_clob has no
 // CPU c-abi today and returns NOT_SUPPORTED — the cevm wrapper falls back
 // to dex_match_cpu. Out-of-tree plugins must rebuild against this header.
-#define LUX_GPU_BACKEND_ABI_VERSION 7
+//
+// ABI v8: adds the FIPS 202 SHA3-256 (op_sha3_256_hash) and SHAKE256 XOF
+// (op_shake256_hash) primitives, distinct from the Ethereum keccak256
+// already at op_keccak256_hash (different padding domain separator —
+// 0x06/0x1F vs 0x01). Needed for PQ-safe Merkle (MERKLE_SHA3) walks and
+// the p3q transcript path in lux-private/multichain-cpp. Slots may be
+// NULL — public lux_gpu_sha3_256_batch / lux_gpu_shake256_batch surface
+// returns LUX_ERROR_NOT_SUPPORTED if the backend hasn't wired them.
+// Out-of-tree plugins must rebuild against this header.
+#define LUX_GPU_BACKEND_ABI_VERSION 8
 
 // =============================================================================
 // Forward declarations (opaque handles)
@@ -452,6 +461,29 @@ typedef struct lux_gpu_backend_vtbl {
         bool* results,
         size_t count
     );
+
+    // -------- Crypto: FIPS 202 SHA3-256 + SHAKE256 (ABI v8) --------
+    //
+    // SHA3-256: FIPS 202 fixed-output 32-byte hash; padding domain
+    // separator 0x06. Distinct from the Ethereum keccak256 already at
+    // op_keccak256_hash (which uses 0x01). One concatenated input slab,
+    // one 32-byte output per input.
+    LuxBackendError (*op_sha3_256_hash)(
+        LuxBackendContext* ctx,
+        const uint8_t* inputs, uint8_t* outputs,
+        const size_t* input_lens, size_t num_inputs
+    );
+
+    // SHAKE256: FIPS 202 XOF; padding domain separator 0x1F. Caller-
+    // specified output length per input. The outputs slab is the
+    // concatenation of every per-input squeeze (total bytes = sum of
+    // output_lens).
+    LuxBackendError (*op_shake256_hash)(
+        LuxBackendContext* ctx,
+        const uint8_t* inputs, uint8_t* outputs,
+        const size_t* input_lens, const size_t* output_lens,
+        size_t num_inputs
+    );
 } lux_gpu_backend_vtbl;
 
 // =============================================================================
@@ -507,6 +539,7 @@ typedef struct {
 #define LUX_CAP_CGGMP21         (1u << 25)
 #define LUX_CAP_ED25519         (1u << 26)
 #define LUX_CAP_SR25519         (1u << 27)
+#define LUX_CAP_SHA3            (1u << 28)   // FIPS 202 SHA3-256 + SHAKE256 (ABI v8)
 
 // =============================================================================
 // Plugin Entry Point

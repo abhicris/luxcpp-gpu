@@ -24,7 +24,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(lux-gpu-core
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "Lightweight GPU acceleration core with plugin architecture"
     LANGUAGES C CXX
 )
@@ -645,6 +645,15 @@ if(LUX_GPU_BUILD_TESTS)
     target_link_libraries(test_backends PRIVATE luxgpu_core)
     add_test(NAME test_backends COMMAND test_backends)
 
+    # FIPS 202 SHA3-256 + SHAKE256 batch tests (ABI v8 surface). Exercises
+    # KAT vectors against the canonical PQClean reference, sponge-state
+    # squeeze-length invariant for SHAKE, and N=8 batch-vs-single parity.
+    # Runs against whichever backend lux_gpu_create() selects (Metal on
+    # Apple Silicon, CPU otherwise).
+    add_executable(test_sha3_batch test/test_sha3_batch.cpp)
+    target_link_libraries(test_sha3_batch PRIVATE luxgpu_core)
+    add_test(NAME test_sha3_batch COMMAND test_sha3_batch)
+
     # --- Adversarial plugin loader tests ---
     # Three malicious shared libraries plus the test harness that drives the
     # private plugin loader through every documented attack class. The libs
@@ -836,7 +845,7 @@ if(LUX_GPU_BUILD_TESTS)
     list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders")
     set_tests_properties(test_gpu_core test_kernel_loader test_zk_ops
                         test_coverage_complete test_edge_cases test_backends
-                        test_coverage_gaps PROPERTIES
+                        test_coverage_gaps test_sha3_batch PROPERTIES
         ENVIRONMENT "${_test_env}"
     )
 endif()

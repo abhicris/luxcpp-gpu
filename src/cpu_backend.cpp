@@ -1333,6 +1333,157 @@ static LuxBackendError cpu_op_keccak256_hash(LuxBackendContext*,
 }
 
 // =============================================================================
+// FIPS 202 SHA3-256 (NIST, padding domain separator 0x06).
+//
+// Same Keccak-f[1600] permutation and rate 136 as the Ethereum keccak256
+// variant above — only the padding byte differs (0x06 vs 0x01). Byte-
+// identical to PQClean's fips202.c::sha3_256() and to libluxcrypto's
+// crypto_sha3_256(). Used as the canonical CPU reference for the
+// op_sha3_256_hash vtbl slot; Metal/CUDA/WGSL plugins must match this
+// implementation byte-for-byte for consensus parity.
+// =============================================================================
+
+static void sha3_256_single(const uint8_t* data, size_t length, uint8_t out[32]) {
+    constexpr size_t rate = 136;
+    uint64_t state[25] = {};
+
+    size_t absorbed = 0;
+    while (absorbed + rate <= length) {
+        for (size_t w = 0; w < rate / 8; ++w) {
+            uint64_t lane = 0;
+            for (size_t b = 0; b < 8; ++b)
+                lane |= uint64_t(data[absorbed + w * 8 + b]) << (b * 8);
+            state[w] ^= lane;
+        }
+        keccak_f1600(state);
+        absorbed += rate;
+    }
+
+    uint8_t padded[136] = {};
+    size_t remaining = length - absorbed;
+    std::memcpy(padded, data + absorbed, remaining);
+    padded[remaining]  = 0x06;     // FIPS 202 SHA3-256 domain separator
+    padded[rate - 1]  |= 0x80;
+
+    for (size_t w = 0; w < rate / 8; ++w) {
+        uint64_t lane = 0;
+        for (size_t b = 0; b < 8; ++b)
+            lane |= uint64_t(padded[w * 8 + b]) << (b * 8);
+        state[w] ^= lane;
+    }
+    keccak_f1600(state);
+
+    for (size_t w = 0; w < 4; ++w) {
+        uint64_t lane = state[w];
+        for (size_t b = 0; b < 8; ++b)
+            out[w * 8 + b] = static_cast<uint8_t>(lane >> (b * 8));
+    }
+}
+
+// FIPS 202 SHAKE256 XOF (NIST, padding domain separator 0x1F).
+//
+// Absorb-then-squeeze sponge: same Keccak-f[1600] and rate 136 as
+// SHA3-256, but padding byte 0x1F and arbitrary output length. After
+// each full rate worth of squeezed output, re-run keccak-f to refresh
+// the state. Byte-identical to PQClean's fips202.c::shake256().
+static void shake256_single(const uint8_t* data, size_t in_len,
+                            uint8_t* out, size_t out_len) {
+    constexpr size_t rate = 136;
+    uint64_t state[25] = {};
+
+    size_t absorbed = 0;
+    while (absorbed + rate <= in_len) {
+        for (size_t w = 0; w < rate / 8; ++w) {
+            uint64_t lane = 0;
+            for (size_t b = 0; b < 8; ++b)
+                lane |= uint64_t(data[absorbed + w * 8 + b]) << (b * 8);
+            state[w] ^= lane;
+        }
+        keccak_f1600(state);
+        absorbed += rate;
+    }
+
+    uint8_t padded[136] = {};
+    size_t remaining = in_len - absorbed;
+    std::memcpy(padded, data + absorbed, remaining);
+    padded[remaining]  = 0x1F;     // FIPS 202 SHAKE256 XOF domain separator
+    padded[rate - 1]  |= 0x80;
+
+    for (size_t w = 0; w < rate / 8; ++w) {
+        uint64_t lane = 0;
+        for (size_t b = 0; b < 8; ++b)
+            lane |= uint64_t(padded[w * 8 + b]) << (b * 8);
+        state[w] ^= lane;
+    }
+    keccak_f1600(state);
+
+    // Squeeze out_len bytes, running keccak-f after each full rate block.
+    size_t produced = 0;
+    while (produced < out_len) {
+        size_t take = out_len - produced;
+        if (take > rate) take = rate;
+        for (size_t i = 0; i < take; ++i) {
+            size_t w = i / 8;
+            size_t b = i % 8;
+            out[produced + i] = static_cast<uint8_t>(state[w] >> (b * 8));
+        }
+        produced += take;
+        if (produced < out_len) {
+            keccak_f1600(state);
+        }
+    }
+}
+
+static LuxBackendError cpu_op_sha3_256_hash(LuxBackendContext*,
+                                             const uint8_t* inputs, uint8_t* outputs,
+                                             const size_t* input_lens, size_t num_inputs) {
+    if (!inputs || !outputs || !input_lens)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    std::vector<size_t> offsets(num_inputs + 1);
+    offsets[0] = 0;
+    for (size_t i = 0; i < num_inputs; i++) {
+        offsets[i + 1] = offsets[i] + input_lens[i];
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for if(num_inputs > 64)
+#endif
+    for (size_t h = 0; h < num_inputs; h++) {
+        sha3_256_single(inputs + offsets[h], input_lens[h], outputs + h * 32);
+    }
+
+    return LUX_BACKEND_OK;
+}
+
+static LuxBackendError cpu_op_shake256_hash(LuxBackendContext*,
+                                             const uint8_t* inputs, uint8_t* outputs,
+                                             const size_t* input_lens, const size_t* output_lens,
+                                             size_t num_inputs) {
+    if (!inputs || !outputs || !input_lens || !output_lens)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    std::vector<size_t> in_offsets(num_inputs + 1);
+    std::vector<size_t> out_offsets(num_inputs + 1);
+    in_offsets[0] = 0;
+    out_offsets[0] = 0;
+    for (size_t i = 0; i < num_inputs; i++) {
+        in_offsets[i + 1]  = in_offsets[i]  + input_lens[i];
+        out_offsets[i + 1] = out_offsets[i] + output_lens[i];
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for if(num_inputs > 64)
+#endif
+    for (size_t h = 0; h < num_inputs; h++) {
+        shake256_single(inputs + in_offsets[h], input_lens[h],
+                        outputs + out_offsets[h], output_lens[h]);
+    }
+
+    return LUX_BACKEND_OK;
+}
+
+// =============================================================================
 // BLS12-381 Curve Operations
 //
 // G1 Jacobian-projective add / scalar-mul on Fp384 (= Z/p where p is the
@@ -2584,6 +2735,10 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     // Classical Schnorr
     .op_ed25519_verify_batch = cpu_op_ed25519_verify_batch,
     .op_sr25519_verify_batch = cpu_op_sr25519_verify_batch,
+
+    // FIPS 202 SHA3-256 + SHAKE256 (ABI v8)
+    .op_sha3_256_hash = cpu_op_sha3_256_hash,
+    .op_shake256_hash = cpu_op_shake256_hash,
 };
 
 // =============================================================================
@@ -2595,14 +2750,15 @@ extern "C" bool cpu_backend_init(lux_gpu_backend_desc* out) {
     out->abi_version = LUX_GPU_BACKEND_ABI_VERSION;
     out->vtbl_size = sizeof(lux_gpu_backend_vtbl);
     out->backend_name = "cpu";
-    out->backend_version = "0.3.0";
+    out->backend_version = "0.4.0";
     uint32_t caps = LUX_CAP_TENSOR_OPS | LUX_CAP_MATMUL | LUX_CAP_NTT | LUX_CAP_MSM
                   | LUX_CAP_UNIFIED_MEMORY | LUX_CAP_FHE | LUX_CAP_TFHE
                   | LUX_CAP_REDUCE | LUX_CAP_SOFTMAX | LUX_CAP_UNARY
                   | LUX_CAP_NORMALIZATION | LUX_CAP_BLS12_381 | LUX_CAP_BN254 | LUX_CAP_KZG
                   | LUX_CAP_POSEIDON2 | LUX_CAP_BLAKE3 | LUX_CAP_BLIND_ROTATE
                   | LUX_CAP_POLY_MUL | LUX_CAP_KECCAK256 | LUX_CAP_ECRECOVER
-                  | LUX_CAP_RINGTAIL | LUX_CAP_FROST | LUX_CAP_CGGMP21;
+                  | LUX_CAP_RINGTAIL | LUX_CAP_FROST | LUX_CAP_CGGMP21
+                  | LUX_CAP_SHA3;
 #if LUX_GPU_LINK_CRYPTO
     caps |= LUX_CAP_MLDSA | LUX_CAP_MLKEM | LUX_CAP_SLHDSA
           | LUX_CAP_ED25519 | LUX_CAP_SR25519;

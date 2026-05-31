@@ -38,7 +38,7 @@ extern "C" {
 // =============================================================================
 
 #define LUX_GPU_VERSION_MAJOR 0
-#define LUX_GPU_VERSION_MINOR 3
+#define LUX_GPU_VERSION_MINOR 4
 #define LUX_GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -343,6 +343,34 @@ LuxError lux_gpu_keccak256_batch(LuxGPU* gpu,
                                  uint8_t* outputs,              // [num_inputs * 32]
                                  const size_t* input_lens,      // Length of each input
                                  size_t num_inputs);
+
+// FIPS 202 SHA3-256 batch hash (NIST padding domain separator 0x06).
+// Distinct from the Ethereum keccak256 variant above (padding 0x01).
+// Fixed 32-byte output per input. Byte-identical to libluxcrypto's
+// crypto_sha3_256 (the canonical CPU reference) on every backend.
+//   - Inputs: concatenated bytes
+//   - Outputs: 32 bytes per input
+//   - Primary use: PQ-safe Merkle (MERKLE_SHA3), p3q transcript hashing
+LuxError lux_gpu_sha3_256_batch(LuxGPU* gpu,
+                                const uint8_t* inputs,          // Concatenated inputs
+                                uint8_t* outputs,               // [num_inputs * 32]
+                                const size_t* input_lens,       // Length of each input
+                                size_t num_inputs);
+
+// FIPS 202 SHAKE256 XOF batch (NIST padding domain separator 0x1F).
+// Caller-specified output length per input — the canonical NIST XOF
+// (rate 1088, capacity 512, arbitrary squeeze length). Byte-identical
+// to PQClean's fips202.c shake256 on every backend.
+//   - Inputs: concatenated bytes
+//   - Outputs: concatenated bytes (one slab per input, sum of output_lens)
+//   - Primary use: cSHAKE256 transcript hashing for p3q, ML-DSA/ML-KEM
+//     symmetric primitives, STARK/FRI Fiat–Shamir.
+LuxError lux_gpu_shake256_batch(LuxGPU* gpu,
+                                const uint8_t* inputs,          // Concatenated inputs
+                                uint8_t* outputs,               // Concatenated outputs
+                                const size_t* input_lens,       // Per-input absorb length
+                                const size_t* output_lens,      // Per-input squeeze length
+                                size_t num_inputs);
 
 // =============================================================================
 // Crypto Operations: secp256k1 ECDSA Recovery (Ethereum ecrecover)

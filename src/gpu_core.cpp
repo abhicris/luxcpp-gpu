@@ -2215,6 +2215,22 @@ LuxError lux_gpu_keccak256_batch(LuxGPU* gpu, const uint8_t* inputs, uint8_t* ou
     return translate_backend_error(gpu->vtbl->op_keccak256_hash(gpu->ctx, inputs, outputs, input_lens, num_inputs));
 }
 
+LuxError lux_gpu_sha3_256_batch(LuxGPU* gpu, const uint8_t* inputs, uint8_t* outputs, const size_t* input_lens, size_t num_inputs) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!inputs || !outputs || !input_lens) return LUX_ERROR_INVALID_ARGUMENT;
+    if (num_inputs == 0) return LUX_OK;
+    if (!gpu->vtbl->op_sha3_256_hash) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_sha3_256_hash(gpu->ctx, inputs, outputs, input_lens, num_inputs));
+}
+
+LuxError lux_gpu_shake256_batch(LuxGPU* gpu, const uint8_t* inputs, uint8_t* outputs, const size_t* input_lens, const size_t* output_lens, size_t num_inputs) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!inputs || !outputs || !input_lens || !output_lens) return LUX_ERROR_INVALID_ARGUMENT;
+    if (num_inputs == 0) return LUX_OK;
+    if (!gpu->vtbl->op_shake256_hash) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_shake256_hash(gpu->ctx, inputs, outputs, input_lens, output_lens, num_inputs));
+}
+
 // =============================================================================
 // Crypto: secp256k1 ECDSA Recovery (Ethereum ecrecover)
 // =============================================================================
