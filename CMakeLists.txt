@@ -14,7 +14,7 @@
 #   - backends/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
 #   - backends/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
 #   - backends/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
-# Set -DKERNELS_DIR=<path> to override the sibling-checkout default
+# Set -DGPU_KERNELS_DIR=<path> to override the sibling-checkout default
 # (../../lux-private/gpu-kernels relative to this file).
 #
 # Usage:
@@ -164,6 +164,15 @@ if(LUX_GPU_LINK_CRYPTO)
         message(STATUS "LUX_GPU_LINK_CRYPTO: disabled (some libs missing — run ${LUX_CRYPTO_BUILD_DIR} configure first)")
     else()
         message(STATUS "LUX_GPU_LINK_CRYPTO: enabled (${LUX_CRYPTO_BUILD_DIR})")
+    endif()
+endif()
+
+# Propagate HAS_CRYPTO + LUX_CRYPTO_DIR to the gpu-kernels backend subprojects
+# so their threshold_ops.hpp resolves the secp256k1/cpp/{curve,field} headers.
+if(LUX_GPU_LINK_CRYPTO)
+    set(HAS_CRYPTO TRUE)
+    if(NOT DEFINED LUX_CRYPTO_DIR)
+        set(LUX_CRYPTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../crypto CACHE PATH "luxcpp/crypto source root")
     endif()
 endif()
 
@@ -502,27 +511,27 @@ set_target_properties(luxgpu_core PROPERTIES
 #   - backends/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
 #   - backends/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
 #
-# Override the checkout location with -DKERNELS_DIR=...
+# Override the checkout location with -DGPU_KERNELS_DIR=...
 # Public-only builds (without lux-private) silently skip plugin subprojects;
 # the CPU backend in this repo remains the authoritative reference.
 # =============================================================================
 
-if(NOT KERNELS_DIR)
+if(NOT GPU_KERNELS_DIR)
     # Back-compat: accept the legacy LUX_PRIVATE_GPU_KERNELS_DIR var.
     if(LUX_PRIVATE_GPU_KERNELS_DIR)
-        set(KERNELS_DIR "${LUX_PRIVATE_GPU_KERNELS_DIR}")
+        set(GPU_KERNELS_DIR "${LUX_PRIVATE_GPU_KERNELS_DIR}")
     else()
-        set(KERNELS_DIR
+        set(GPU_KERNELS_DIR
             "${CMAKE_CURRENT_SOURCE_DIR}/../../lux-private/gpu-kernels"
             CACHE PATH "Path to lux-private/gpu-kernels checkout (for plugin builds)")
     endif()
 endif()
 
-if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${KERNELS_DIR}/backends/metal/CMakeLists.txt)
+if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${GPU_KERNELS_DIR}/backends/metal/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${KERNELS_DIR}/backends/metal ${CMAKE_BINARY_DIR}/metal_backend)
+    add_subdirectory(${GPU_KERNELS_DIR}/backends/metal ${CMAKE_BINARY_DIR}/metal_backend)
     set(HAS_METAL_BACKEND TRUE)
-    message(STATUS "Metal backend: ENABLED (built from ${KERNELS_DIR}/backends/metal)")
+    message(STATUS "Metal backend: ENABLED (built from ${GPU_KERNELS_DIR}/backends/metal)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/metal_backend/libluxgpu_backend_metal.dylib")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/metal_backend")
 else()
@@ -535,11 +544,11 @@ set(HAS_CUDA_BACKEND FALSE)
 # kernel set + plugin sources; wiring it as a subproject (rather than
 # expecting a pre-installed dylib) keeps consumers from juggling two build
 # trees. Gating: caller opts in via -DLUX_GPU_DAWN_BACKEND=ON.
-if(LUX_GPU_DAWN_BACKEND AND EXISTS ${KERNELS_DIR}/backends/webgpu/CMakeLists.txt)
+if(LUX_GPU_DAWN_BACKEND AND EXISTS ${GPU_KERNELS_DIR}/backends/webgpu/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${KERNELS_DIR}/backends/webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
+    add_subdirectory(${GPU_KERNELS_DIR}/backends/webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
     set(HAS_DAWN_BACKEND TRUE)
-    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ${KERNELS_DIR}/backends/webgpu)")
+    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ${GPU_KERNELS_DIR}/backends/webgpu)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/webgpu_backend/libluxgpu_backend_webgpu${CMAKE_SHARED_LIBRARY_SUFFIX}")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/webgpu_backend")
 else()
