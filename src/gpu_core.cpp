@@ -2231,6 +2231,30 @@ LuxError lux_gpu_shake256_batch(LuxGPU* gpu, const uint8_t* inputs, uint8_t* out
     return translate_backend_error(gpu->vtbl->op_shake256_hash(gpu->ctx, inputs, outputs, input_lens, output_lens, num_inputs));
 }
 
+// gpu_cshake256_batch: NIST SP 800-185 §3.3 cSHAKE256.
+// Brand-neutral surface (no lux_ prefix). Empty (N, S) degenerates to
+// SHAKE256 per the spec — backend handles both cases via op_cshake256_hash.
+LuxError gpu_cshake256_batch(LuxGPU* gpu,
+                             const uint8_t* function_name, size_t function_name_len,
+                             const uint8_t* customisation, size_t customisation_len,
+                             const uint8_t* inputs, uint8_t* outputs,
+                             const size_t* input_lens, const size_t* output_lens,
+                             size_t num_inputs) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!inputs || !outputs || !input_lens || !output_lens) return LUX_ERROR_INVALID_ARGUMENT;
+    if (function_name_len > 0 && !function_name) return LUX_ERROR_INVALID_ARGUMENT;
+    if (customisation_len > 0 && !customisation) return LUX_ERROR_INVALID_ARGUMENT;
+    if (num_inputs == 0) return LUX_OK;
+    if (!gpu->vtbl->op_cshake256_hash) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_cshake256_hash(
+        gpu->ctx,
+        function_name, function_name_len,
+        customisation, customisation_len,
+        inputs, outputs,
+        input_lens, output_lens,
+        num_inputs));
+}
+
 // =============================================================================
 // Crypto: secp256k1 ECDSA Recovery (Ethereum ecrecover)
 // =============================================================================

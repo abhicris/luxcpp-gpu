@@ -1484,6 +1484,181 @@ static LuxBackendError cpu_op_shake256_hash(LuxBackendContext*,
 }
 
 // =============================================================================
+// NIST SP 800-185 §3 cSHAKE256 — customisable SHAKE256.
+//
+// The encode/bytepad helpers below implement the spec literals exactly:
+//   left_encode(x)     — §2.3.1 (length-prefixed big-endian)
+//   encode_string(S)   — §2.3.2 (left_encode(|S|) || S, |S| in BITS)
+//   bytepad(X, w)      — §2.3.3 (prepend left_encode(w), zero-pad to multiple of w)
+//
+// Per §3.3, when N == "" && S == "" the call degenerates to SHAKE256
+// (padding 0x1F). Otherwise the absorb sequence is
+//   bytepad( encode_string(N) || encode_string(S), 136 ) || X || padding 0x04.
+//
+// Byte-equal to the SP 800-185 §A.1/A.2 test vectors and XKCP's cSHAKE256.
+// =============================================================================
+
+static void cshake_left_encode(std::vector<uint8_t>& out, uint64_t x) {
+    // left_encode(x): n = max(1, ceil(log256(x+1))); produce n || big-endian x
+    uint8_t bytes[8];
+    int n = 0;
+    if (x == 0) {
+        bytes[0] = 0;
+        n = 1;
+    } else {
+        uint64_t v = x;
+        while (v > 0) {
+            bytes[n++] = static_cast<uint8_t>(v & 0xff);
+            v >>= 8;
+        }
+        // currently little-endian, need big-endian
+        for (int i = 0; i < n / 2; ++i) std::swap(bytes[i], bytes[n - 1 - i]);
+    }
+    out.push_back(static_cast<uint8_t>(n));
+    for (int i = 0; i < n; ++i) out.push_back(bytes[i]);
+}
+
+static void cshake_encode_string(std::vector<uint8_t>& out, const uint8_t* s, size_t s_byte_len) {
+    // encode_string(S) = left_encode(|S| in bits) || S
+    cshake_left_encode(out, static_cast<uint64_t>(s_byte_len) * 8u);
+    for (size_t i = 0; i < s_byte_len; ++i) out.push_back(s[i]);
+}
+
+// Build bytepad(encode_string(N) || encode_string(S), 136). Returns the
+// padded prefix; length is always a multiple of 136 (rate).
+static std::vector<uint8_t> cshake_build_prefix(const uint8_t* N, size_t n_len,
+                                                const uint8_t* S, size_t s_len) {
+    std::vector<uint8_t> z;
+    z.reserve(64 + n_len + s_len);
+    cshake_left_encode(z, 136);             // bytepad header: left_encode(w=136)
+    cshake_encode_string(z, N, n_len);
+    cshake_encode_string(z, S, s_len);
+    // zero-pad to multiple of 136
+    while (z.size() % 136 != 0) z.push_back(0);
+    return z;
+}
+
+// cshake256_single absorbs (prefix || X) then applies cSHAKE padding 0x04.
+// When prefix_len == 0 it uses SHAKE256 padding (0x1F) per the spec.
+static void cshake256_single(const uint8_t* prefix, size_t prefix_len,
+                             const uint8_t* data, size_t in_len,
+                             uint8_t* out, size_t out_len) {
+    constexpr size_t rate = 136;
+    uint64_t state[25] = {};
+
+    const uint8_t domain_byte = (prefix_len == 0) ? uint8_t(0x1F) : uint8_t(0x04);
+
+    // Absorb prefix in full blocks (prefix_len is always a multiple of rate
+    // by construction, so this consumes it entirely).
+    size_t pa = 0;
+    while (pa + rate <= prefix_len) {
+        for (size_t w = 0; w < rate / 8; ++w) {
+            uint64_t lane = 0;
+            for (size_t b = 0; b < 8; ++b)
+                lane |= uint64_t(prefix[pa + w * 8 + b]) << (b * 8);
+            state[w] ^= lane;
+        }
+        keccak_f1600(state);
+        pa += rate;
+    }
+    // Any prefix tail (defensive — should be zero after bytepad)
+    uint8_t carry[136] = {};
+    size_t carry_used = prefix_len - pa;
+    for (size_t i = 0; i < carry_used; ++i) carry[i] = prefix[pa + i];
+
+    // Absorb X into the carry buffer, flushing full blocks.
+    size_t consumed = 0;
+    while (consumed < in_len) {
+        size_t room = rate - carry_used;
+        size_t take = std::min(room, in_len - consumed);
+        for (size_t i = 0; i < take; ++i)
+            carry[carry_used + i] = data[consumed + i];
+        carry_used += take;
+        consumed   += take;
+        if (carry_used == rate) {
+            for (size_t w = 0; w < rate / 8; ++w) {
+                uint64_t lane = 0;
+                for (size_t b = 0; b < 8; ++b)
+                    lane |= uint64_t(carry[w * 8 + b]) << (b * 8);
+                state[w] ^= lane;
+            }
+            keccak_f1600(state);
+            std::memset(carry, 0, rate);
+            carry_used = 0;
+        }
+    }
+
+    // Final padded block: carry[0..carry_used] || domain || 0..0 || 0x80
+    carry[carry_used] |= domain_byte;
+    carry[rate - 1]   |= 0x80;
+    for (size_t w = 0; w < rate / 8; ++w) {
+        uint64_t lane = 0;
+        for (size_t b = 0; b < 8; ++b)
+            lane |= uint64_t(carry[w * 8 + b]) << (b * 8);
+        state[w] ^= lane;
+    }
+    keccak_f1600(state);
+
+    // Squeeze out_len bytes.
+    size_t produced = 0;
+    while (produced < out_len) {
+        size_t take = out_len - produced;
+        if (take > rate) take = rate;
+        for (size_t i = 0; i < take; ++i) {
+            size_t w = i / 8;
+            size_t b = i % 8;
+            out[produced + i] = static_cast<uint8_t>(state[w] >> (b * 8));
+        }
+        produced += take;
+        if (produced < out_len) {
+            keccak_f1600(state);
+        }
+    }
+}
+
+static LuxBackendError cpu_op_cshake256_hash(LuxBackendContext*,
+                                             const uint8_t* N, size_t n_len,
+                                             const uint8_t* S, size_t s_len,
+                                             const uint8_t* inputs, uint8_t* outputs,
+                                             const size_t* input_lens, const size_t* output_lens,
+                                             size_t num_inputs) {
+    if (!inputs || !outputs || !input_lens || !output_lens)
+        return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (n_len > 0 && !N) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+    if (s_len > 0 && !S) return LUX_BACKEND_ERROR_INVALID_ARGUMENT;
+
+    // Build the bytepad-aligned prefix once. Empty (N, S) → empty prefix
+    // and cshake256_single picks the SHAKE256 padding byte.
+    std::vector<uint8_t> prefix;
+    if (n_len > 0 || s_len > 0) {
+        prefix = cshake_build_prefix(N, n_len, S, s_len);
+    }
+
+    std::vector<size_t> in_offsets(num_inputs + 1);
+    std::vector<size_t> out_offsets(num_inputs + 1);
+    in_offsets[0] = 0;
+    out_offsets[0] = 0;
+    for (size_t i = 0; i < num_inputs; i++) {
+        in_offsets[i + 1]  = in_offsets[i]  + input_lens[i];
+        out_offsets[i + 1] = out_offsets[i] + output_lens[i];
+    }
+
+    const uint8_t* px = prefix.empty() ? nullptr : prefix.data();
+    const size_t   pl = prefix.size();
+
+#ifdef _OPENMP
+    #pragma omp parallel for if(num_inputs > 64)
+#endif
+    for (size_t h = 0; h < num_inputs; h++) {
+        cshake256_single(px, pl,
+                         inputs + in_offsets[h], input_lens[h],
+                         outputs + out_offsets[h], output_lens[h]);
+    }
+
+    return LUX_BACKEND_OK;
+}
+
+// =============================================================================
 // BLS12-381 Curve Operations
 //
 // G1 Jacobian-projective add / scalar-mul on Fp384 (= Z/p where p is the
@@ -2739,6 +2914,9 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
     // FIPS 202 SHA3-256 + SHAKE256 (ABI v8)
     .op_sha3_256_hash = cpu_op_sha3_256_hash,
     .op_shake256_hash = cpu_op_shake256_hash,
+
+    // NIST SP 800-185 cSHAKE256 (ABI v9)
+    .op_cshake256_hash = cpu_op_cshake256_hash,
 };
 
 // =============================================================================
@@ -2750,7 +2928,7 @@ extern "C" bool cpu_backend_init(lux_gpu_backend_desc* out) {
     out->abi_version = LUX_GPU_BACKEND_ABI_VERSION;
     out->vtbl_size = sizeof(lux_gpu_backend_vtbl);
     out->backend_name = "cpu";
-    out->backend_version = "0.4.0";
+    out->backend_version = "0.5.0";
     uint32_t caps = LUX_CAP_TENSOR_OPS | LUX_CAP_MATMUL | LUX_CAP_NTT | LUX_CAP_MSM
                   | LUX_CAP_UNIFIED_MEMORY | LUX_CAP_FHE | LUX_CAP_TFHE
                   | LUX_CAP_REDUCE | LUX_CAP_SOFTMAX | LUX_CAP_UNARY

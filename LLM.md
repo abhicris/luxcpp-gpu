@@ -80,13 +80,14 @@ Metal, CUDA, and WebGPU plugin source + .metal/.cu/.wgsl shaders live in
 **`lux-private/gpu-kernels`** — not in this repo. When this CMake sees a
 sibling checkout of that repo at the default location
 (`../../lux-private/gpu-kernels`), it builds the plugins as subprojects
-of this tree. Override with `-DLUX_PRIVATE_GPU_KERNELS_DIR=...`.
+of this tree. Override with `-DKERNELS_DIR=...`.
 
 ```
 lux-private/gpu-kernels/
-├── metal/        → libluxgpu_backend_metal.dylib
-├── webgpu/       → libluxgpu_backend_webgpu.{dylib,so}
-├── cuda/         → libluxgpu_backend_cuda.so
+├── backends/
+│   ├── metal/    → libluxgpu_backend_metal.dylib
+│   ├── webgpu/   → libluxgpu_backend_webgpu.{dylib,so}
+│   └── cuda/     → libluxgpu_backend_cuda.so
 └── kernels/      # SOURCE OF TRUTH for shaders:
     ├── crypto/<prim>/{metal,cuda,wgsl,plugin}/   # bls, bn254, kzg, …
     ├── aivm/{metal,cuda,wgsl}/
@@ -97,11 +98,12 @@ lux-private/gpu-kernels/
     └── common/
 ```
 
-The metal+webgpu plugin CMakeLists stage shaders into a flat-by-domain
-layout under `${BINARY_DIR}/<backend>_backend/staged-shaders/` at
-configure time, preserving the legacy `crypto/foo.metal`,
+The `backends/{metal,webgpu}` plugin CMakeLists stage shaders into a
+flat-by-domain layout under `${BINARY_DIR}/<backend>_backend/shaders/`
+at configure time, preserving the legacy `crypto/foo.metal`,
 `fhe/foo.metal`, `aivm/foo.metal` relpath convention that
-`metal_plugin.mm` and `webgpu_plugin.cpp` load by.
+`backends/metal/src/plugin.mm` and `backends/webgpu/src/plugin.cpp`
+load by. (Phase 3 normalizes to `crypto/<prim>/foo.metal`.)
 
 Public history: `luxcpp/metal` and `luxcpp/webgpu` are **archived**
 since 2026-05-28; their commit history was merged into
@@ -130,6 +132,6 @@ cmake --build build -j$(nproc)
 - `LUX_GPU_BACKEND_PATH` — extra plugin search dirs (`:` separated)
 - `LUX_METAL_KERNEL_PATH` / `LUX_WGSL_KERNEL_PATH` — override shader
   source root (default = compile-time `${BINARY_DIR}/<backend>_backend/
-  staged-shaders` or installed `/usr/local/share/lux-gpu/{metal,wgsl}`)
+  shaders` or installed `/usr/local/share/lux-gpu/{metal,wgsl}`)
 
 The Go bindings (`lux/gpu`) wrap this C API via cgo unchanged.

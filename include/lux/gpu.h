@@ -38,7 +38,7 @@ extern "C" {
 // =============================================================================
 
 #define LUX_GPU_VERSION_MAJOR 0
-#define LUX_GPU_VERSION_MINOR 4
+#define LUX_GPU_VERSION_MINOR 5
 #define LUX_GPU_VERSION_PATCH 0
 
 // =============================================================================
@@ -363,14 +363,46 @@ LuxError lux_gpu_sha3_256_batch(LuxGPU* gpu,
 // to PQClean's fips202.c shake256 on every backend.
 //   - Inputs: concatenated bytes
 //   - Outputs: concatenated bytes (one slab per input, sum of output_lens)
-//   - Primary use: cSHAKE256 transcript hashing for p3q, ML-DSA/ML-KEM
-//     symmetric primitives, STARK/FRI Fiat–Shamir.
+//   - Primary use: ML-DSA / ML-KEM symmetric primitives, STARK/FRI
+//     Fiat–Shamir, cSHAKE256 building block.
 LuxError lux_gpu_shake256_batch(LuxGPU* gpu,
                                 const uint8_t* inputs,          // Concatenated inputs
                                 uint8_t* outputs,               // Concatenated outputs
                                 const size_t* input_lens,       // Per-input absorb length
                                 const size_t* output_lens,      // Per-input squeeze length
                                 size_t num_inputs);
+
+// NIST SP 800-185 §3.3 cSHAKE256 — customisable SHAKE256.
+//
+//   cshake256(X, L, N, S) =
+//       SHAKE256(X, L)                                if N == "" && S == ""
+//       Keccak[512](bytepad(encode_string(N)
+//                        || encode_string(S), 136)
+//                   || X || padding_byte 0x04, L)    otherwise
+//
+// All entries in a batch share (N, S). The implementation assembles the
+// bytepad-aligned prefix once and absorbs it before each entry's input.
+// Byte-identical to the NIST SP 800-185 §A worked examples and to
+// XKCP's cSHAKE256 on every backend.
+//   - function_name / customisation: per-batch (N, S); pass NULL+0 when
+//     empty (degenerates to SHAKE256)
+//   - inputs: concatenated per-entry bytes (X_i)
+//   - outputs: concatenated per-entry squeeze (sum of output_lens)
+//   - Primary use: p3q Fiat–Shamir transcript hashing, KMAC256 and
+//     ParallelHash256 building block.
+//
+// Brand-neutral surface — no lux_ prefix. Existing lux_gpu_* symbols
+// stay for compat; new public crypto surfaces use the gpu_* namespace.
+LuxError gpu_cshake256_batch(LuxGPU* gpu,
+                             const uint8_t* function_name,   // N (may be NULL)
+                             size_t function_name_len,
+                             const uint8_t* customisation,   // S (may be NULL)
+                             size_t customisation_len,
+                             const uint8_t* inputs,          // Concatenated X_i
+                             uint8_t* outputs,               // Concatenated squeezes
+                             const size_t* input_lens,       // Per-entry absorb length
+                             const size_t* output_lens,      // Per-entry squeeze length
+                             size_t num_inputs);
 
 // =============================================================================
 // Crypto Operations: secp256k1 ECDSA Recovery (Ethereum ecrecover)

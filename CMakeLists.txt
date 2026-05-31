@@ -9,13 +9,13 @@
 #   - CPU fallback backend (builtin)
 #   - Backend-agnostic tests
 #
-# Backend plugins live in lux-private/gpu-kernels (private moat) and are
-# built independently or as subprojects of this tree:
-#   - lux-private/gpu-kernels/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
-#   - lux-private/gpu-kernels/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
-#   - lux-private/gpu-kernels/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
-# Set -DLUX_PRIVATE_GPU_KERNELS_DIR=<path> to override the sibling-checkout
-# default (../../lux-private/gpu-kernels relative to this file).
+# Backend plugins live under lux-private/gpu-kernels/backends/ (private moat)
+# and are built independently or as subprojects of this tree:
+#   - backends/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
+#   - backends/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
+#   - backends/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
+# Set -DKERNELS_DIR=<path> to override the sibling-checkout default
+# (../../lux-private/gpu-kernels relative to this file).
 #
 # Usage:
 #   cmake -B build
@@ -24,7 +24,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(lux-gpu-core
-    VERSION 0.4.0
+    VERSION 0.5.0
     DESCRIPTION "Lightweight GPU acceleration core with plugin architecture"
     LANGUAGES C CXX
 )
@@ -496,28 +496,33 @@ set_target_properties(luxgpu_core PROPERTIES
 )
 
 # =============================================================================
-# Backend plugins live in lux-private/gpu-kernels and are built as
-# subprojects of this CMake tree when a sibling checkout is present:
-#   - lux-private/gpu-kernels/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
-#   - lux-private/gpu-kernels/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
-#   - lux-private/gpu-kernels/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
+# Backend plugins live under lux-private/gpu-kernels/backends/ and are built
+# as subprojects of this CMake tree when a sibling checkout is present:
+#   - backends/metal  → libluxgpu_backend_metal.dylib   (macOS arm64)
+#   - backends/cuda   → libluxgpu_backend_cuda.so       (Linux/Windows)
+#   - backends/webgpu → libluxgpu_backend_webgpu.so     (cross-platform)
 #
-# Override the checkout location with -DLUX_PRIVATE_GPU_KERNELS_DIR=...
+# Override the checkout location with -DKERNELS_DIR=...
 # Public-only builds (without lux-private) silently skip plugin subprojects;
 # the CPU backend in this repo remains the authoritative reference.
 # =============================================================================
 
-if(NOT LUX_PRIVATE_GPU_KERNELS_DIR)
-    set(LUX_PRIVATE_GPU_KERNELS_DIR
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../lux-private/gpu-kernels"
-        CACHE PATH "Path to lux-private/gpu-kernels checkout (for plugin builds)")
+if(NOT KERNELS_DIR)
+    # Back-compat: accept the legacy LUX_PRIVATE_GPU_KERNELS_DIR var.
+    if(LUX_PRIVATE_GPU_KERNELS_DIR)
+        set(KERNELS_DIR "${LUX_PRIVATE_GPU_KERNELS_DIR}")
+    else()
+        set(KERNELS_DIR
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../lux-private/gpu-kernels"
+            CACHE PATH "Path to lux-private/gpu-kernels checkout (for plugin builds)")
+    endif()
 endif()
 
-if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${LUX_PRIVATE_GPU_KERNELS_DIR}/metal/CMakeLists.txt)
+if(APPLE AND LUX_GPU_METAL_BACKEND AND EXISTS ${KERNELS_DIR}/backends/metal/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${LUX_PRIVATE_GPU_KERNELS_DIR}/metal ${CMAKE_BINARY_DIR}/metal_backend)
+    add_subdirectory(${KERNELS_DIR}/backends/metal ${CMAKE_BINARY_DIR}/metal_backend)
     set(HAS_METAL_BACKEND TRUE)
-    message(STATUS "Metal backend: ENABLED (built from ${LUX_PRIVATE_GPU_KERNELS_DIR}/metal)")
+    message(STATUS "Metal backend: ENABLED (built from ${KERNELS_DIR}/backends/metal)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/metal_backend/libluxgpu_backend_metal.dylib")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/metal_backend")
 else()
@@ -526,19 +531,15 @@ endif()
 
 set(HAS_CUDA_BACKEND FALSE)
 
-# WebGPU/Dawn backend plugin. lux-private/gpu-kernels/webgpu carries the
-# canonical WGSL kernel set + plugin sources; wiring it as a subproject
-# (rather than expecting a pre-installed dylib) keeps consumers from
-# juggling two build trees. Gating: caller opts in via
-# -DLUX_GPU_DAWN_BACKEND=ON. The webgpu CMakeLists carries its own Dawn /
-# wgpu-native detect and fails loudly if neither is present, so leaving
-# the option off by default avoids breaking minimal builds while keeping
-# the wire in place for the WITH_WEBGPU=ON fhe path.
-if(LUX_GPU_DAWN_BACKEND AND EXISTS ${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu/CMakeLists.txt)
+# WebGPU/Dawn backend plugin. backends/webgpu carries the canonical WGSL
+# kernel set + plugin sources; wiring it as a subproject (rather than
+# expecting a pre-installed dylib) keeps consumers from juggling two build
+# trees. Gating: caller opts in via -DLUX_GPU_DAWN_BACKEND=ON.
+if(LUX_GPU_DAWN_BACKEND AND EXISTS ${KERNELS_DIR}/backends/webgpu/CMakeLists.txt)
     set(LUX_GPU_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include CACHE PATH "Canonical GPU ABI include dir" FORCE)
-    add_subdirectory(${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
+    add_subdirectory(${KERNELS_DIR}/backends/webgpu ${CMAKE_BINARY_DIR}/webgpu_backend)
     set(HAS_DAWN_BACKEND TRUE)
-    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ${LUX_PRIVATE_GPU_KERNELS_DIR}/webgpu)")
+    message(STATUS "WebGPU/Dawn backend: ENABLED (built from ${KERNELS_DIR}/backends/webgpu)")
     message(STATUS "  Plugin: ${CMAKE_BINARY_DIR}/webgpu_backend/libluxgpu_backend_webgpu${CMAKE_SHARED_LIBRARY_SUFFIX}")
     message(STATUS "  To use: LUX_GPU_BACKEND_PATH=${CMAKE_BINARY_DIR}/webgpu_backend")
 else()

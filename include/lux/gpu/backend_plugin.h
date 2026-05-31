@@ -50,8 +50,18 @@ extern "C" {
 // the p3q transcript path in lux-private/multichain-cpp. Slots may be
 // NULL — public lux_gpu_sha3_256_batch / lux_gpu_shake256_batch surface
 // returns LUX_ERROR_NOT_SUPPORTED if the backend hasn't wired them.
-// Out-of-tree plugins must rebuild against this header.
-#define LUX_GPU_BACKEND_ABI_VERSION 8
+//
+// ABI v9: adds NIST SP 800-185 cSHAKE256 (op_cshake256_hash). Customisable
+// SHAKE256 with per-batch (function_name N, customisation S). All entries
+// in a batch share the same (N, S) — the loader assembles the bytepad-
+// aligned prefix once, then the backend absorbs it before each entry's
+// input. Padding domain separator is 0x04 (NOT 0x1F); when both N and S
+// are empty the call degenerates to SHAKE256 per the spec. Used by p3q
+// Fiat-Shamir transcript hashing and the kmac/parallelhash variants on
+// top. Public surface: gpu_cshake256_batch (brand-neutral). Slot may be
+// NULL — returns LUX_ERROR_NOT_SUPPORTED. Out-of-tree plugins must
+// rebuild against this header.
+#define LUX_GPU_BACKEND_ABI_VERSION 9
 
 // =============================================================================
 // Forward declarations (opaque handles)
@@ -480,6 +490,21 @@ typedef struct lux_gpu_backend_vtbl {
     // output_lens).
     LuxBackendError (*op_shake256_hash)(
         LuxBackendContext* ctx,
+        const uint8_t* inputs, uint8_t* outputs,
+        const size_t* input_lens, const size_t* output_lens,
+        size_t num_inputs
+    );
+
+    // cSHAKE256: NIST SP 800-185 customisable SHAKE256. Per-batch
+    // (function_name, customisation) — every entry shares the same
+    // prefix bytes (caller-supplied bytepad-aligned). When both are
+    // empty, degenerates to SHAKE256 per the spec (padding 0x1F);
+    // otherwise uses cSHAKE padding 0x04 with the bytepad prefix
+    // absorbed before the per-entry input. ABI v9.
+    LuxBackendError (*op_cshake256_hash)(
+        LuxBackendContext* ctx,
+        const uint8_t* function_name, size_t function_name_len,
+        const uint8_t* customisation, size_t customisation_len,
         const uint8_t* inputs, uint8_t* outputs,
         const size_t* input_lens, const size_t* output_lens,
         size_t num_inputs
