@@ -731,6 +731,20 @@ if(LUX_GPU_BUILD_TESTS)
             ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders"
         )
 
+        # cSHAKE256 NIST SP 800-185 §A KAT — pilot for the ops/ pattern.
+        # CPU + Metal both verify against the published expected_hex values.
+        add_executable(test_cshake256_kat test/test_cshake256_kat.cpp)
+        target_link_libraries(test_cshake256_kat PRIVATE
+            luxgpu_core_static
+            luxgpu_metal_static
+        )
+        target_include_directories(test_cshake256_kat PRIVATE include src)
+        target_compile_definitions(test_cshake256_kat PRIVATE
+            CSHAKE256_KAT_PATH="${GPU_KERNELS_DIR}/ops/crypto/cshake256/tests/kat_sp800_185.json"
+            CSHAKE256_KAT_HAS_METAL=1
+        )
+        add_test(NAME test_cshake256_kat COMMAND test_cshake256_kat)
+
         # MSM cross-backend determinism — focused parity test for the post-MSM
         # normalize pass that canonicalizes Jacobian projective bytes. Without
         # this normalize step two backends that compute the same MSM via
