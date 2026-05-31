@@ -728,7 +728,7 @@ if(LUX_GPU_BUILD_TESTS)
         endif()
         add_test(NAME test_backend_parity COMMAND test_backend_parity)
         set_tests_properties(test_backend_parity PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/shaders;LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/shaders"
         )
 
         # cSHAKE256 NIST SP 800-185 §A KAT — pilot for the ops/ pattern.
@@ -760,7 +760,7 @@ if(LUX_GPU_BUILD_TESTS)
         target_include_directories(test_msm_parity PRIVATE include src)
         add_test(NAME test_msm_parity COMMAND test_msm_parity)
         set_tests_properties(test_msm_parity PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/shaders"
         )
     endif()
 
@@ -792,7 +792,7 @@ if(LUX_GPU_BUILD_TESTS)
         target_include_directories(test_round_trips PRIVATE include src)
         add_test(NAME test_round_trips COMMAND test_round_trips)
         set_tests_properties(test_round_trips PROPERTIES
-            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders"
+            ENVIRONMENT "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/shaders"
         )
     else()
         # CPU-only build: still run round-trips against the CPU backend.
@@ -859,14 +859,14 @@ if(LUX_GPU_BUILD_TESTS)
     # output then fail.)
     set(_test_env "LUX_GPU_BACKEND_PATH=${CMAKE_CURRENT_BINARY_DIR}")
     if(HAS_METAL_BACKEND)
-        list(APPEND _test_env "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/staged-shaders")
+        list(APPEND _test_env "LUX_METAL_KERNEL_PATH=${CMAKE_BINARY_DIR}/metal_backend/shaders")
     endif()
     # WGSL kernel sources are staged into ${CMAKE_BINARY_DIR}/webgpu_backend/
-    # staged-shaders by lux-private/gpu-kernels/webgpu/CMakeLists. The path is
+    # shaders by lux-private/gpu-kernels/webgpu/CMakeLists. The path is
     # set unconditionally so a WebGPU plugin loaded via the dispatcher can
     # find them. With no WebGPU plugin built, the env var is harmless (the
-    # staged-shaders dir simply does not exist).
-    list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/staged-shaders")
+    # shaders dir simply does not exist).
+    list(APPEND _test_env "LUX_WGSL_KERNEL_PATH=${CMAKE_BINARY_DIR}/webgpu_backend/shaders")
     set_tests_properties(test_gpu_core test_kernel_loader test_zk_ops
                         test_coverage_complete test_edge_cases test_backends
                         test_coverage_gaps test_sha3_batch PROPERTIES
