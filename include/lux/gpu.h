@@ -997,6 +997,58 @@ LuxError lux_gpu_sr25519_verify_batch(LuxGPU* gpu,
                                       size_t count);
 
 // =============================================================================
+// ML steel primitives (ABI v10): GEMM, FlashAttention, Conv2D
+// =============================================================================
+//
+// Brand-neutral surface — no `lux_` prefix. Each function dispatches
+// through the active backend's op_gemm / op_attention / op_conv vtbl
+// slot. NULL slot returns LUX_ERROR_NOT_SUPPORTED (the canonical case
+// for CPU, Metal, and WebGPU today — only CUDA has scoped launchers).
+//
+// Buffers are HOST pointers; the backend stages H2D / D2H exactly like
+// the FHE/NTT host-pointer surface above.
+
+// Single-precision GEMM (row-major):
+//   C[M x N] = alpha * A[M x K] @ B[K x N] + beta * C[M x N]
+LuxError gpu_gemm(LuxGPU* gpu,
+                  const float* a, const float* b, float* c,
+                  float alpha, float beta,
+                  uint32_t M, uint32_t N, uint32_t K);
+
+// FlashAttention forward (FP32). Online-softmax tile pipeline, O(N)
+// scratch. Layout for Q / K / V / output: [B, H, S, D] row-major.
+//   - scale = 1/sqrt(D) (caller-precomputed)
+//   - lse may be NULL (skip log-sum-exp output); when non-NULL shape is
+//     [B, H, S].
+//   - is_causal masks j > i in the softmax (standard decoder attention).
+LuxError gpu_attention(LuxGPU* gpu,
+                       const float* q, const float* k, const float* v,
+                       float* output, float* lse,
+                       float scale,
+                       uint32_t batch_size, uint32_t num_heads,
+                       uint32_t seq_len, uint32_t head_dim,
+                       bool is_causal);
+
+// Tiled 2-D convolution (FP32, NCHW).
+//   input:  [batch_size, in_channels,  in_height,  in_width]
+//   weight: [out_channels, in_channels, kernel_h, kernel_w]
+//   bias:   [out_channels]  (may be NULL)
+//   output: [batch_size, out_channels, out_height, out_width] (caller-allocated)
+// Output shape:
+//   out_h = (in_h + 2*pad_h - dilation_h*(kernel_h-1) - 1) / stride_h + 1
+//   out_w = analogous
+LuxError gpu_conv2d(LuxGPU* gpu,
+                    const float* input, const float* weight, const float* bias,
+                    float* output,
+                    uint32_t batch_size,
+                    uint32_t in_channels, uint32_t out_channels,
+                    uint32_t in_height, uint32_t in_width,
+                    uint32_t kernel_h, uint32_t kernel_w,
+                    uint32_t stride_h, uint32_t stride_w,
+                    uint32_t pad_h, uint32_t pad_w,
+                    uint32_t dilation_h, uint32_t dilation_w);
+
+// =============================================================================
 // Stream/Event Management
 // =============================================================================
 

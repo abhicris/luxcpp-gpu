@@ -61,7 +61,23 @@ extern "C" {
 // top. Public surface: gpu_cshake256_batch (brand-neutral). Slot may be
 // NULL — returns LUX_ERROR_NOT_SUPPORTED. Out-of-tree plugins must
 // rebuild against this header.
-#define LUX_GPU_BACKEND_ABI_VERSION 9
+//
+// ABI v10: adds the ML "steel" surface — fused GEMM, FlashAttention
+// forward, and tiled 2-D convolution. The three slots wrap the existing
+// host launchers under ops/steel/{gemm,attention,conv}/cuda/ which were
+// already compiled into libluxgpu_backend_cuda.so but had no public
+// dispatch path.
+//   * op_gemm  : C = alpha * A @ B + beta * C   (row-major FP32)
+//   * op_attention : O = softmax(Q K^T / sqrt(D)) V using FlashAttention
+//                    (online softmax, FP32, optional causal mask)
+//   * op_conv  : tiled 2-D conv (NCHW, FP32, stride/pad/dilation,
+//                optional bias)
+// Each takes raw host pointers — the backend stages H2D/D2H exactly like
+// op_ntt_forward / op_modexp. Slots may be NULL — public surface returns
+// LUX_ERROR_NOT_SUPPORTED. Public surface: gpu_gemm / gpu_attention /
+// gpu_conv2d (brand-neutral, no lux_ prefix). Out-of-tree plugins must
+// rebuild against this header.
+#define LUX_GPU_BACKEND_ABI_VERSION 10
 
 // =============================================================================
 // Forward declarations (opaque handles)
@@ -509,6 +525,55 @@ typedef struct lux_gpu_backend_vtbl {
         const size_t* input_lens, const size_t* output_lens,
         size_t num_inputs
     );
+
+    // -------- ML steel: GEMM / FlashAttention / Conv2D (ABI v10) --------
+    //
+    // Single-precision (FP32) row-major matrix multiply with alpha/beta.
+    //   C[M x N] = alpha * A[M x K] @ B[K x N] + beta * C[M x N]
+    // All three buffers are host pointers — backend manages staging.
+    // Validation: a, b, c non-null AND M*N, M*K, K*N do not overflow.
+    LuxBackendError (*op_gemm)(
+        LuxBackendContext* ctx,
+        const float* a, const float* b, float* c,
+        float alpha, float beta,
+        uint32_t M, uint32_t N, uint32_t K
+    );
+
+    // FlashAttention forward (FP32). Online-softmax tile pipeline; O(N)
+    // memory instead of O(N^2). All buffers row-major NHWC-style layout
+    // [B x H x S x D] for Q/K/V/output. `lse` is optional [B x H x S]
+    // log-sum-exp scratch for backward — pass NULL when not training.
+    //   O[i] = sum_j softmax_j( Q_i · K_j^T * scale ) · V_j  (for j ≤ i if causal)
+    // scale is the standard 1/sqrt(D) precomputed by the caller.
+    LuxBackendError (*op_attention)(
+        LuxBackendContext* ctx,
+        const float* q, const float* k, const float* v,
+        float* output, float* lse,
+        float scale,
+        uint32_t batch_size, uint32_t num_heads,
+        uint32_t seq_len, uint32_t head_dim,
+        bool is_causal
+    );
+
+    // Tiled 2-D convolution (FP32, NCHW). Output shape:
+    //   out_h = (in_h + 2*pad_h - dilation_h*(kernel_h-1) - 1) / stride_h + 1
+    //   out_w = analogous
+    // input:  [batch_size, in_channels,  in_h,  in_w]
+    // weight: [out_channels, in_channels, kernel_h, kernel_w]
+    // bias:   [out_channels] or NULL
+    // output: [batch_size, out_channels, out_h, out_w] (caller-allocated)
+    LuxBackendError (*op_conv)(
+        LuxBackendContext* ctx,
+        const float* input, const float* weight, const float* bias,
+        float* output,
+        uint32_t batch_size,
+        uint32_t in_channels, uint32_t out_channels,
+        uint32_t in_height, uint32_t in_width,
+        uint32_t kernel_h, uint32_t kernel_w,
+        uint32_t stride_h, uint32_t stride_w,
+        uint32_t pad_h, uint32_t pad_w,
+        uint32_t dilation_h, uint32_t dilation_w
+    );
 } lux_gpu_backend_vtbl;
 
 // =============================================================================
@@ -565,6 +630,7 @@ typedef struct {
 #define LUX_CAP_ED25519         (1u << 26)
 #define LUX_CAP_SR25519         (1u << 27)
 #define LUX_CAP_SHA3            (1u << 28)   // FIPS 202 SHA3-256 + SHAKE256 (ABI v8)
+#define LUX_CAP_STEEL           (1u << 29)   // op_gemm + op_attention + op_conv (ABI v10)
 
 // =============================================================================
 // Plugin Entry Point

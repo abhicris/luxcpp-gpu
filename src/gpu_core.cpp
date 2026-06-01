@@ -2797,4 +2797,103 @@ LuxError lux_bls_aggregate(LuxGPU* gpu,
     return LUX_OK;
 }
 
+// =============================================================================
+// ML steel primitives (ABI v10): GEMM / FlashAttention / Conv2D
+// =============================================================================
+//
+// Same dispatch shape as gpu_cshake256_batch: validate, short-circuit on
+// zero work, return NOT_SUPPORTED when the slot is unwired, otherwise
+// translate the backend error code. Buffers are host pointers — the
+// backend stages H2D/D2H itself (mirror of op_modexp / op_tfhe_*).
+
+// Overflow guard: returns true iff a * b would not fit in size_t.
+static inline bool gpu_steel_mul_overflows(size_t a, size_t b) {
+    if (a == 0 || b == 0) return false;
+    return a > (std::numeric_limits<size_t>::max() / b);
+}
+
+LuxError gpu_gemm(LuxGPU* gpu,
+                  const float* a, const float* b, float* c,
+                  float alpha, float beta,
+                  uint32_t M, uint32_t N, uint32_t K) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!a || !b || !c) return LUX_ERROR_INVALID_ARGUMENT;
+    if (M == 0 || N == 0 || K == 0) return LUX_OK;
+    // Each of the three buffers must fit in size_t element-count terms.
+    if (gpu_steel_mul_overflows((size_t)M, (size_t)K)) return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows((size_t)K, (size_t)N)) return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows((size_t)M, (size_t)N)) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_gemm) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_gemm(
+        gpu->ctx, a, b, c, alpha, beta, M, N, K));
+}
+
+LuxError gpu_attention(LuxGPU* gpu,
+                       const float* q, const float* k, const float* v,
+                       float* output, float* lse,
+                       float scale,
+                       uint32_t batch_size, uint32_t num_heads,
+                       uint32_t seq_len, uint32_t head_dim,
+                       bool is_causal) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!q || !k || !v || !output) return LUX_ERROR_INVALID_ARGUMENT;
+    // lse is optional — caller passes NULL when not training.
+    if (batch_size == 0 || num_heads == 0 || seq_len == 0 || head_dim == 0)
+        return LUX_OK;
+    // [B, H, S, D] must fit in size_t.
+    size_t bh = (size_t)batch_size * (size_t)num_heads;
+    if (gpu_steel_mul_overflows((size_t)batch_size, (size_t)num_heads))
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows(bh, (size_t)seq_len)) return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows(bh * (size_t)seq_len, (size_t)head_dim))
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_attention) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_attention(
+        gpu->ctx, q, k, v, output, lse, scale,
+        batch_size, num_heads, seq_len, head_dim, is_causal));
+}
+
+LuxError gpu_conv2d(LuxGPU* gpu,
+                    const float* input, const float* weight, const float* bias,
+                    float* output,
+                    uint32_t batch_size,
+                    uint32_t in_channels, uint32_t out_channels,
+                    uint32_t in_height, uint32_t in_width,
+                    uint32_t kernel_h, uint32_t kernel_w,
+                    uint32_t stride_h, uint32_t stride_w,
+                    uint32_t pad_h, uint32_t pad_w,
+                    uint32_t dilation_h, uint32_t dilation_w) {
+    if (!gpu || !gpu->vtbl) return LUX_ERROR_INVALID_ARGUMENT;
+    if (!input || !weight || !output) return LUX_ERROR_INVALID_ARGUMENT;
+    // bias is optional (may be NULL).
+    if (batch_size == 0 || in_channels == 0 || out_channels == 0 ||
+        in_height == 0 || in_width == 0 ||
+        kernel_h == 0 || kernel_w == 0 ||
+        stride_h == 0 || stride_w == 0 ||
+        dilation_h == 0 || dilation_w == 0) {
+        return LUX_ERROR_INVALID_ARGUMENT;
+    }
+    // Per-launcher output-shape contract: the lux_cuda_steel_conv2d_tiled
+    // host launcher recomputes out_h / out_w from the same formula, so we
+    // only need to bound-check the input dims here.
+    size_t in_spatial = (size_t)in_height * (size_t)in_width;
+    if (gpu_steel_mul_overflows((size_t)in_height, (size_t)in_width))
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows((size_t)in_channels, in_spatial))
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (gpu_steel_mul_overflows((size_t)batch_size,
+                                 (size_t)in_channels * in_spatial))
+        return LUX_ERROR_INVALID_ARGUMENT;
+    if (!gpu->vtbl->op_conv) return LUX_ERROR_NOT_SUPPORTED;
+    return translate_backend_error(gpu->vtbl->op_conv(
+        gpu->ctx, input, weight, bias, output,
+        batch_size,
+        in_channels, out_channels,
+        in_height, in_width,
+        kernel_h, kernel_w,
+        stride_h, stride_w,
+        pad_h, pad_w,
+        dilation_h, dilation_w));
+}
+
 } // extern "C"

@@ -2917,6 +2917,19 @@ static const lux_gpu_backend_vtbl cpu_vtbl = {
 
     // NIST SP 800-185 cSHAKE256 (ABI v9)
     .op_cshake256_hash = cpu_op_cshake256_hash,
+
+    // ML steel: GEMM / FlashAttention / Conv2D (ABI v10)
+    //
+    // No scoped CPU implementation in this repo — these slots are
+    // intentionally left as nullptr so the public gpu_gemm /
+    // gpu_attention / gpu_conv2d helpers return LUX_ERROR_NOT_SUPPORTED.
+    // A reference CPU backend for these primitives is out of scope
+    // here (the canonical ML reference lives in lux-private/ml). The
+    // slots exist for forward-compatibility — wiring one in only
+    // changes the dispatch result, never the public ABI surface.
+    .op_gemm       = nullptr,
+    .op_attention  = nullptr,
+    .op_conv       = nullptr,
 };
 
 // =============================================================================
