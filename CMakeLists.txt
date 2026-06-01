@@ -603,6 +603,26 @@ if(LUX_GPU_BUILD_TESTS)
     endif()
     add_test(NAME test_zk_groth16 COMMAND test_zk_groth16)
 
+    # ABI v10 ML steel ops parity (gpu_gemm + gpu_attention) — CPU oracle
+    # vs whatever backend the runtime resolves. Backends without an
+    # op_gemm / op_attention vtbl slot (CPU, Metal, WebGPU today) return
+    # NOT_SUPPORTED and the test skips cleanly with exit 0. On hosts where
+    # the CUDA plugin is loadable (LUX_GPU_BACKEND_PATH points at a built
+    # libluxgpu_backend_cuda.so) and LUX_GPU_BACKEND=cuda is set, the test
+    # exercises the real launchers.
+    add_executable(test_steel_parity test/test_steel_parity.cpp)
+    target_link_libraries(test_steel_parity PRIVATE luxgpu_core)
+    target_include_directories(test_steel_parity PRIVATE include)
+    add_test(NAME test_steel_parity COMMAND test_steel_parity)
+    # Best-effort: if a sibling CUDA plugin build is staged at the standard
+    # gpu-kernels location, surface LUX_GPU_BACKEND_PATH so ctest picks it
+    # up. Caller can still override at run time.
+    set(_steel_cuda_plugin_dir "${GPU_KERNELS_DIR}/backends/cuda/build")
+    if(EXISTS ${_steel_cuda_plugin_dir})
+        set_tests_properties(test_steel_parity PROPERTIES
+            ENVIRONMENT "LUX_GPU_BACKEND_PATH=${_steel_cuda_plugin_dir}")
+    endif()
+
     # HQC kernel tests — exercises params query, low-level kernels
     # (GF(2)^N polymul, Reed-Solomon / Reed-Muller decode), batch
     # keypair / encaps / decaps round-trip, determinism, and implicit
