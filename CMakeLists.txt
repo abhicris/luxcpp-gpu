@@ -675,6 +675,14 @@ if(LUX_GPU_BUILD_TESTS)
     target_link_libraries(test_backends PRIVATE luxgpu_core)
     add_test(NAME test_backends COMMAND test_backends)
 
+    # AUTO-backend contract: host-agnostic invariants every consumer relies on
+    # (CPU floor, AUTO determinism, name round-trip, no AUTO leak, selected
+    # backend is available). Complements test_backends (per-backend parity)
+    # and test_plugin_loader (adversarial probes).
+    add_executable(test_auto_backend_contract test/test_auto_backend_contract.cpp)
+    target_link_libraries(test_auto_backend_contract PRIVATE luxgpu_core)
+    add_test(NAME test_auto_backend_contract COMMAND test_auto_backend_contract)
+
     # FIPS 202 SHA3-256 + SHAKE256 batch tests (ABI v8 surface). Exercises
     # KAT vectors against the canonical PQClean reference, sponge-state
     # squeeze-length invariant for SHAKE, and N=8 batch-vs-single parity.
