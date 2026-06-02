@@ -2476,7 +2476,20 @@ LuxError lux_bn254_pairing(LuxGPU* gpu, const void* pairs, uint8_t out_result[32
     if (!out_result) return LUX_ERROR_INVALID_ARGUMENT;
     if (count > 0 && !pairs) return LUX_ERROR_INVALID_ARGUMENT;
     if (gpu->vtbl->op_bn254_pairing) {
-        return translate_backend_error(gpu->vtbl->op_bn254_pairing(gpu->ctx, pairs, out_result, count));
+        // Backend dispatch. NOT_SUPPORTED falls back to the canonical CPU
+        // oracle — this is how a backend signals "I can't handle this call
+        // shape" (e.g. n_pairs > LUX_BN254_MAX_PAIRS_PER_BATCH, or Apple's
+        // MTLCompilerService refuses the heavy Fp12 PSO). Every legal
+        // EIP-197 input therefore produces the same 32-byte answer
+        // regardless of LUX_GPU_BACKEND — consensus-safe by construction.
+        // INVALID_ARGUMENT remains a real "input violates contract" signal
+        // and propagates to the caller.
+        const LuxBackendError be = gpu->vtbl->op_bn254_pairing(gpu->ctx, pairs, out_result, count);
+        if (be == LUX_BACKEND_ERROR_NOT_SUPPORTED) {
+            const int rc = ::bn254_pairing(static_cast<const uint8_t*>(pairs), count, out_result);
+            return (rc == 0) ? LUX_OK : LUX_ERROR_INVALID_ARGUMENT;
+        }
+        return translate_backend_error(be);
     }
     // CPU fallback via canonical c-abi.
     const int rc = ::bn254_pairing(static_cast<const uint8_t*>(pairs), count, out_result);
