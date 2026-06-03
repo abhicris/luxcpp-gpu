@@ -1,0 +1,3 @@
+[submodule "webgpu/third_party/llm.c"]
+	path = webgpu/third_party/llm.c
+	url = https://github.com/karpathy/llm.c
